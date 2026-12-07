@@ -317,7 +317,6 @@ def main() -> None:
         fp16=use_fp16,
         tf32=use_bf16,
         optim=optim_name,
-        group_by_length=True,
         logging_steps=25,
         eval_strategy="steps",
         eval_steps=eval_steps,
