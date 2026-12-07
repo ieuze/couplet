@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI 给您对对联 · Qwen3.5 现代版</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="hero">
+      <div class="seal">对联</div>
+      <h1>AI 给您对对联</h1>
+      <p class="subtitle">
+        致敬九年前的 <a href="https://ai.binwang.me" target="_blank" rel="noopener">ai.binwang.me</a>，
+        基于 Qwen3.5 与王斌数据集两阶段后训练，免费 CPU 驱动
+      </p>
+    </header>
+
+    <section class="input-card">
+      <form id="couplet-form" class="form-row">
+        <input
+          id="upper-input"
+          type="text"
+          maxlength="32"
+          placeholder="请输入上联（2–32字），例如：魔法少女伊莉雅"
+          autocomplete="off"
+          required
+        />
+        <button id="submit-btn" type="submit" class="btn primary">对下联</button>
+      </form>
+
+      <div class="examples" aria-label="示例上联">
+        <span class="examples-label">试试看：</span>
+        <button type="button" class="chip" data-upper="春风又绿江南岸">春风又绿江南岸</button>
+        <button type="button" class="chip" data-upper="魔法少女伊莉雅">魔法少女伊莉雅</button>
+        <button type="button" class="chip" data-upper="代码写完无报错">代码写完无报错</button>
+        <button type="button" class="chip" data-upper="上海自来水来自海上">上海自来水来自海上</button>
+        <button type="button" class="chip" data-upper="人工智能改变世界">人工智能改变世界</button>
+        <button type="button" class="chip" data-upper="今天中午吃什么">今天中午吃什么</button>
+      </div>
+
+      <p id="status-msg" class="status hidden" role="status"></p>
+    </section>
+
+    <section id="result-area" class="couplet-stage hidden" aria-live="polite">
+      <div class="scrolls">
+        <div class="scroll">
+          <div class="scroll-tag">上联</div>
+          <div id="upper-display" class="scroll-text"></div>
+        </div>
+        <div class="scroll">
+          <div class="scroll-tag">下联</div>
+          <div id="lower-display" class="scroll-text"></div>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="reroll-btn" type="button" class="btn secondary">换一条</button>
+        <button id="copy-btn" type="button" class="btn ghost">复制对联</button>
+      </div>
+
+      <div id="checks-bar" class="checks-bar"></div>
+      <div id="meta-line" class="meta-line"></div>
+    </section>
+
+    <footer class="footer">
+      <p>
+        开源协议：<a href="https://github.com/ieuze/couplet-qwen/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0</a>
+        ·
+        源码：<a href="https://github.com/ieuze/couplet-qwen" target="_blank" rel="noopener">ieuze/couplet-qwen</a>
+        ·
+        数据致谢：<a href="https://huggingface.co/datasets/wb14123/couplet" target="_blank" rel="noopener">wb14123/couplet</a>
+      </p>
+    </footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

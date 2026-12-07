@@ -1,0 +1,162 @@
+"""Stage-2 verifiable-reward GRPO training script for Chinese couplet hard constraints."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from couplet_qwen.prompts import format_prompt
+from couplet_qwen.rules import compute_grpo_reward
+from couplet_qwen.train.collator import LORA_TARGET_MODULES
+
+
+def _extract_completion_text(completion: Any) -> str:
+    if isinstance(completion, str):
+        return completion
+    if isinstance(completion, list) and completion:
+        first = completion[0]
+        if isinstance(first, dict) and "content" in first:
+            return str(first["content"])
+        return str(first)
+    if isinstance(completion, dict) and "content" in completion:
+        return str(completion["content"])
+    return str(completion)
+
+
+def couplet_rule_reward(completions: list[Any], upper: list[str], **kwargs: Any) -> list[float]:
+    """TRL-compatible verifiable reward function backed by `couplet_qwen.rules`."""
+    rewards: list[float] = []
+    for comp, u in zip(completions, upper):
+        text = _extract_completion_text(comp)
+        score, _ = compute_grpo_reward(u, text)
+        rewards.append(score)
+    return rewards
+
+
+def _load_grpo_prompts(path: Path, max_samples: int | None = None) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            u = obj["upper"]
+            rows.append({"prompt": format_prompt(u), "upper": u})
+            if max_samples and len(rows) >= max_samples:
+                break
+    return rows
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Stage-2 Verifiable-Reward GRPO for couplets")
+    parser.add_argument(
+        "--model-path",
+        type=Path,
+        required=True,
+        help="Path to Stage-1 text-only Qwen3_5ForCausalLM checkpoint",
+    )
+    parser.add_argument(
+        "--prompts-file",
+        type=Path,
+        default=Path("data/processed/grpo_prompts.jsonl"),
+    )
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--max-samples", type=int, default=10000)
+    parser.add_argument("--max-steps", type=int, default=1200)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--grad-accum", type=int, default=2)
+    parser.add_argument("--num-generations", type=int, default=8)
+    parser.add_argument("--max-completion-length", type=int, default=48)
+    parser.add_argument("--temperature", type=float, default=0.9)
+    parser.add_argument("--beta", type=float, default=0.04, help="KL penalty coefficient")
+    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--full-ft", action="store_true", help="Full fine-tune instead of LoRA")
+    parser.add_argument("--lora-r", type=int, default=32)
+    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    import torch
+    from datasets import Dataset
+    from transformers import AutoTokenizer, Qwen3_5ForCausalLM
+    from trl import GRPOConfig, GRPOTrainer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+
+    print(f"[grpo] Loading Stage-1 text-only model from {args.model_path}")
+    model = Qwen3_5ForCausalLM.from_pretrained(
+        args.model_path,
+        dtype=torch.bfloat16,
+    )
+
+    peft_config = None
+    if not args.full_ft:
+        from peft import LoraConfig
+
+        peft_config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=0.0,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=list(LORA_TARGET_MODULES),
+        )
+
+    rows = _load_grpo_prompts(args.prompts_file, max_samples=args.max_samples)
+    train_ds = Dataset.from_list(rows)
+
+    grpo_cfg = GRPOConfig(
+        output_dir=str(args.output_dir),
+        max_steps=args.max_steps,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        num_generations=args.num_generations,
+        max_completion_length=args.max_completion_length,
+        temperature=args.temperature,
+        beta=args.beta,
+        learning_rate=args.lr,
+        lr_scheduler_type="cosine",
+        warmup_ratio=0.05,
+        bf16=True,
+        logging_steps=10,
+        save_steps=max(50, args.max_steps // 4),
+        save_total_limit=4,
+        report_to="none",
+        seed=args.seed,
+    )
+
+    trainer = GRPOTrainer(
+        model=model,
+        processing_class=tokenizer,
+        reward_funcs=[couplet_rule_reward],
+        args=grpo_cfg,
+        train_dataset=train_ds,
+        peft_config=peft_config,
+    )
+
+    trainer.train()
+
+    final_dir = args.output_dir / "final"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    if peft_config is not None:
+        print(f"[grpo] Merging GRPO LoRA adapter into text-only checkpoint at {final_dir}")
+        merged = trainer.model.merge_and_unload()
+        merged.save_pretrained(final_dir, safe_serialization=True)
+    else:
+        trainer.model.save_pretrained(final_dir, safe_serialization=True)
+    tokenizer.save_pretrained(final_dir)
+    print(f"[grpo] Done. Saved text-only GRPO checkpoint to {final_dir}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,311 @@
+"""Stage-1 SFT training script for Qwen3.5 text-only backbones (Full SFT or High-Rank LoRA)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+from couplet_qwen.prompts import extract_lower_from_completion, format_prompt
+from couplet_qwen.rules import evaluate_pair
+from couplet_qwen.train.collator import (
+    LORA_TARGET_MODULES,
+    TorchCoupletSFTCollator,
+    build_sft_example,
+)
+
+
+def _check_accelerated_kernels() -> dict[str, bool]:
+    status = {
+        "fla": importlib.util.find_spec("fla") is not None,
+        "causal_conv1d": importlib.util.find_spec("causal_conv1d") is not None,
+        "flash_attn": importlib.util.find_spec("flash_attn") is not None,
+    }
+    print(f"[kernels] availability: {status}")
+    if not status["fla"] or not status["causal_conv1d"]:
+        print(
+            "[WARNING] `flash-linear-attention` (fla) or `causal-conv1d` is missing! "
+            "Qwen3.5 Gated DeltaNet layers will fall back to slower PyTorch reference kernels."
+        )
+    return status
+
+
+def _load_jsonl_pairs(path: Path) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            rows.append({"upper": obj["upper"], "lower": obj["lower"]})
+    return rows
+
+
+def _load_sample_uppers(path: Path | None, limit: int = 10) -> list[str]:
+    if path is None or not path.exists():
+        return [
+            "春风又绿江南岸",
+            "上海自来水来自海上",
+            "代码写完无报错",
+            "魔法少女伊莉雅",
+            "人工智能改变世界",
+        ]
+    uppers: list[str] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            uppers.append(json.loads(line)["upper"])
+            if len(uppers) >= limit:
+                break
+    return uppers
+
+
+def _build_hf_dataset(
+    rows: list[dict[str, str]],
+    tokenizer: Any,
+    max_length: int,
+) -> Any:
+    from datasets import Dataset
+
+    eos_id = tokenizer.eos_token_id
+    if eos_id is None:
+        raise ValueError("Tokenizer must define `eos_token_id`")
+
+    def _encode_batch(batch: dict[str, list[str]]) -> dict[str, list[list[int]]]:
+        prompts = [format_prompt(u) for u in batch["upper"]]
+        p_enc = tokenizer(prompts, add_special_tokens=False)["input_ids"]
+        t_enc = tokenizer(batch["lower"], add_special_tokens=False)["input_ids"]
+        out_ids, out_labels, out_masks = [], [], []
+        for p_ids, t_ids in zip(p_enc, t_enc):
+            ex = build_sft_example(p_ids, t_ids, eos_token_id=eos_id, max_length=max_length)
+            out_ids.append(ex["input_ids"])
+            out_labels.append(ex["labels"])
+            out_masks.append(ex["attention_mask"])
+        return {"input_ids": out_ids, "labels": out_labels, "attention_mask": out_masks}
+
+    ds = Dataset.from_list(rows)
+    return ds.map(
+        _encode_batch,
+        batched=True,
+        batch_size=4096,
+        remove_columns=ds.column_names,
+        desc="Tokenizing couplets",
+    )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Stage-1 SFT for Qwen3.5 text-only couplets")
+    parser.add_argument(
+        "--model-id",
+        type=str,
+        default="Qwen/Qwen3.5-2B-Base",
+        help="HF model ID or local checkpoint (e.g. Qwen3.5-2B-Base or 0.8B-Base)",
+    )
+    parser.add_argument("--train-file", type=Path, default=Path("data/processed/train_clean.jsonl"))
+    parser.add_argument("--val-file", type=Path, default=Path("data/processed/val_classical.jsonl"))
+    parser.add_argument("--modern-preview-file", type=Path, default=Path("data/test_modern.jsonl"))
+    parser.add_argument(
+        "--mix-modern-jsonl",
+        type=Path,
+        default=None,
+        help="Optional v2 synthetic modern couplets JSONL to mix into training",
+    )
+    parser.add_argument("--mix-modern-repeat", type=int, default=1)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--mode", choices=("full", "lora"), default="full")
+    parser.add_argument("--lora-r", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=128)
+    parser.add_argument("--lora-dropout", type=float, default=0.0)
+    parser.add_argument("--merge-and-save", action="store_true", default=True)
+    parser.add_argument("--epochs", type=float, default=2.0)
+    parser.add_argument("--max-steps", type=int, default=-1)
+    parser.add_argument("--max-train-samples", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--eval-batch-size", type=int, default=128)
+    parser.add_argument("--grad-accum", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--warmup-ratio", type=float, default=0.03)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--max-length", type=int, default=160)
+    parser.add_argument("--eval-fraction", type=float, default=0.25)
+    parser.add_argument("--optim", type=str, default="adamw_torch_fused")
+    parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    import torch
+    from transformers import (
+        AutoTokenizer,
+        Qwen3_5ForCausalLM,
+        Trainer,
+        TrainerCallback,
+        TrainingArguments,
+    )
+
+    _check_accelerated_kernels()
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model_id)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    print(f"[sft] Loading text-only Qwen3_5ForCausalLM from {args.model_id} (vision dropped)")
+    model = Qwen3_5ForCausalLM.from_pretrained(
+        args.model_id,
+        dtype=torch.bfloat16,
+    )
+    model.config.use_cache = False
+
+    if args.grad_checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    if args.mode == "lora":
+        from peft import LoraConfig, get_peft_model
+
+        lora_cfg = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=list(LORA_TARGET_MODULES),
+        )
+        model = get_peft_model(model, lora_cfg)
+        model.print_trainable_parameters()
+
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(
+        f"[sft] Parameters: total={total_params / 1e6:.1f}M, "
+        f"trainable={trainable_params / 1e6:.1f}M ({100 * trainable_params / total_params:.1f}%)"
+    )
+
+    train_rows = _load_jsonl_pairs(args.train_file)
+    if args.mix_modern_jsonl is not None:
+        modern_rows = _load_jsonl_pairs(args.mix_modern_jsonl)
+        train_rows.extend(modern_rows * max(1, args.mix_modern_repeat))
+        print(
+            f"[sft] Mixed {len(modern_rows)} x {args.mix_modern_repeat} modern couplets into train"
+        )
+
+    rng = random.Random(args.seed)
+    rng.shuffle(train_rows)
+    if args.max_train_samples:
+        train_rows = train_rows[: args.max_train_samples]
+
+    val_rows = _load_jsonl_pairs(args.val_file)
+    train_ds = _build_hf_dataset(train_rows, tokenizer, args.max_length)
+    val_ds = _build_hf_dataset(val_rows, tokenizer, args.max_length)
+
+    lr = args.lr if args.lr is not None else (2e-4 if args.mode == "lora" else 2e-5)
+    steps_per_epoch = max(1, len(train_ds) // (args.batch_size * args.grad_accum))
+    eval_steps = max(10, int(steps_per_epoch * args.eval_fraction))
+    if args.max_steps > 0:
+        eval_steps = min(eval_steps, max(5, args.max_steps // 2))
+
+    preview_uppers = _load_sample_uppers(args.modern_preview_file, limit=6)
+
+    class PreviewCallback(TrainerCallback):
+        def on_evaluate(self, cb_args: Any, state: Any, control: Any, model: Any = None, **kw: Any):
+            if model is None or not state.is_world_process_zero:
+                return
+            was_training = model.training
+            model.eval()
+            print(f"\n[preview @ step {state.global_step}]")
+            with torch.no_grad():
+                for u in preview_uppers:
+                    enc = tokenizer(format_prompt(u), return_tensors="pt").to(model.device)
+                    out = model.generate(
+                        **enc,
+                        max_new_tokens=40,
+                        do_sample=False,
+                        pad_token_id=tokenizer.pad_token_id,
+                        eos_token_id=tokenizer.eos_token_id,
+                    )
+                    gen = tokenizer.decode(
+                        out[0][enc["input_ids"].shape[1] :], skip_special_tokens=True
+                    )
+                    lower = extract_lower_from_completion(gen)
+                    sc = evaluate_pair(u, lower)
+                    flag = "PASS" if sc.strict_pass else f"len={sc.length_ok},tone={sc.end_tone_ok}"
+                    print(f"  {u} -> {lower}  [{flag}, meter={sc.meter_score:.2f}]")
+            if was_training:
+                model.train()
+
+    training_args = TrainingArguments(
+        output_dir=str(args.output_dir),
+        num_train_epochs=args.epochs,
+        max_steps=args.max_steps,
+        per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.eval_batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        learning_rate=lr,
+        lr_scheduler_type="cosine",
+        warmup_ratio=args.warmup_ratio,
+        weight_decay=args.weight_decay,
+        bf16=True,
+        tf32=True,
+        optim=args.optim,
+        group_by_length=True,
+        logging_steps=25,
+        eval_strategy="steps",
+        eval_steps=eval_steps,
+        save_strategy="steps",
+        save_steps=eval_steps,
+        save_total_limit=6,
+        load_best_model_at_end=False,
+        dataloader_num_workers=4,
+        report_to="none",
+        seed=args.seed,
+        remove_unused_columns=False,
+    )
+
+    collator = TorchCoupletSFTCollator(pad_token_id=tokenizer.pad_token_id)
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
+        data_collator=collator,
+        callbacks=[PreviewCallback()],
+    )
+
+    trainer.train()
+
+    final_dir = args.output_dir / "final"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "lora" and args.merge_and_save:
+        print(f"[sft] Merging LoRA adapter into text-only Qwen3_5ForCausalLM at {final_dir}")
+        merged = model.merge_and_unload()
+        merged.save_pretrained(final_dir, safe_serialization=True)
+        # Also keep raw adapter for reference.
+        adapter_dir = args.output_dir / "lora_adapter"
+        model.save_pretrained(adapter_dir)
+    else:
+        model.save_pretrained(final_dir, safe_serialization=True)
+    tokenizer.save_pretrained(final_dir)
+
+    meta = {
+        "base_model": args.model_id,
+        "mode": args.mode,
+        "lr": lr,
+        "epochs": args.epochs,
+        "train_samples": len(train_ds),
+        "val_samples": len(val_ds),
+    }
+    (args.output_dir / "run_meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"[sft] Done. Saved text-only checkpoint to {final_dir}")
+
+
+if __name__ == "__main__":
+    main()

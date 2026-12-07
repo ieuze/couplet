@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Large artifacts & checkpoints (keep small curated test sets in data/)
+artifacts/
+checkpoints/
+models/
+outputs/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.dat
+data/processed/
+data/raw/
+eval_outputs/
+
+# Node / Cloudflare Wrangler
+web/.wrangler/
+web/node_modules/
+.dev.vars
+.env
+.env.*
+!.env.example

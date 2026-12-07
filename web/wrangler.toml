@@ -1,0 +1,14 @@
+name = "couplet-qwen-web"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "./public"
+
+[vars]
+# Replace with your deployed HF Space direct URL, e.g. https://ieuze-couplet-qwen.hf.space
+BACKEND_URL = "https://ieuze-couplet-qwen.hf.space"
+CACHE_TTL_SECONDS = "2592000"
+RATE_LIMIT_PER_MIN = "20"
+
+# Bind a Cloudflare KV namespace in dashboard or via `wrangler kv namespace create COUPLET_CACHE`
+# [[kv_namespaces]]
+# binding = "COUPLET_CACHE"
+# id = "<your-kv-namespace-id>"
