@@ -135,8 +135,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-fraction", type=float, default=0.25)
     parser.add_argument("--optim", type=str, default="adamw_torch_fused")
     parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument("--resume-from-checkpoint", type=str, default=None)
+    parser.add_argument(
+        "--precision",
+        choices=("auto", "bf16", "fp16"),
+        default="auto",
+        help="auto uses bf16 on sm_80+ (A100/H100/5080) and fp16 AMP on sm_75 (T4)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
+
+
+def _resolve_precision(requested: str) -> tuple[bool, bool]:
+    import torch
+
+    if requested == "bf16":
+        return True, False
+    if requested == "fp16":
+        return False, True
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        print(f"[sft] Detected CUDA compute capability: sm_{major}{minor}")
+        if major >= 8:
+            return True, False
+        return False, True
+    return False, False
 
 
 def main() -> None:
@@ -152,6 +175,22 @@ def main() -> None:
     )
 
     _check_accelerated_kernels()
+    use_bf16, use_fp16 = _resolve_precision(args.precision)
+    if use_fp16 and args.mode == "full":
+        # Full-model FP16 weights cannot be unscaled by GradScaler; load FP32 master weights
+        # when doing full FT with fp16 AMP, or use LoRA on 16GB T4.
+        load_dtype = torch.float32
+    elif use_bf16:
+        load_dtype = torch.bfloat16
+    elif use_fp16:
+        load_dtype = torch.float16
+    else:
+        load_dtype = torch.float32
+
+    print(
+        f"[sft] Precision config: bf16={use_bf16}, fp16={use_fp16}, "
+        f"load_dtype={load_dtype}, mode={args.mode}"
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id)
     if tokenizer.pad_token_id is None:
@@ -160,7 +199,7 @@ def main() -> None:
     print(f"[sft] Loading text-only Qwen3_5ForCausalLM from {args.model_id} (vision dropped)")
     model = Qwen3_5ForCausalLM.from_pretrained(
         args.model_id,
-        dtype=torch.bfloat16,
+        dtype=load_dtype,
     )
     model.config.use_cache = False
 
@@ -179,6 +218,13 @@ def main() -> None:
             target_modules=list(LORA_TARGET_MODULES),
         )
         model = get_peft_model(model, lora_cfg)
+        # Keep trainable LoRA weights in FP32 so GradScaler under FP16 AMP never fails.
+        if use_fp16:
+            for p in model.parameters():
+                if p.requires_grad and p.dtype != torch.float32:
+                    p.data = p.data.to(torch.float32)
+        if args.grad_checkpointing and hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
         model.print_trainable_parameters()
 
     total_params = sum(p.numel() for p in model.parameters())
@@ -218,7 +264,9 @@ def main() -> None:
             if model is None or not state.is_world_process_zero:
                 return
             was_training = model.training
+            prev_cache = getattr(model.config, "use_cache", False)
             model.eval()
+            model.config.use_cache = True
             print(f"\n[preview @ step {state.global_step}]")
             with torch.no_grad():
                 for u in preview_uppers:
@@ -237,8 +285,14 @@ def main() -> None:
                     sc = evaluate_pair(u, lower)
                     flag = "PASS" if sc.strict_pass else f"len={sc.length_ok},tone={sc.end_tone_ok}"
                     print(f"  {u} -> {lower}  [{flag}, meter={sc.meter_score:.2f}]")
+            model.config.use_cache = prev_cache
             if was_training:
                 model.train()
+
+    optim_name = args.optim
+    if use_fp16 and optim_name == "adamw_torch_fused":
+        # Safe across Turing/PyTorch versions with GradScaler
+        optim_name = "adamw_torch"
 
     training_args = TrainingArguments(
         output_dir=str(args.output_dir),
@@ -251,9 +305,11 @@ def main() -> None:
         lr_scheduler_type="cosine",
         warmup_ratio=args.warmup_ratio,
         weight_decay=args.weight_decay,
-        bf16=True,
-        tf32=True,
-        optim=args.optim,
+        max_grad_norm=1.0,
+        bf16=use_bf16,
+        fp16=use_fp16,
+        tf32=use_bf16,
+        optim=optim_name,
         group_by_length=True,
         logging_steps=25,
         eval_strategy="steps",
@@ -262,7 +318,7 @@ def main() -> None:
         save_steps=eval_steps,
         save_total_limit=6,
         load_best_model_at_end=False,
-        dataloader_num_workers=4,
+        dataloader_num_workers=2,
         report_to="none",
         seed=args.seed,
         remove_unused_columns=False,
@@ -278,19 +334,26 @@ def main() -> None:
         callbacks=[PreviewCallback()],
     )
 
-    trainer.train()
+    resume_arg: bool | str | None = args.resume_from_checkpoint
+    if resume_arg == "auto":
+        ckpts = sorted(args.output_dir.glob("checkpoint-*"))
+        resume_arg = str(ckpts[-1]) if ckpts else None
+    trainer.train(resume_from_checkpoint=resume_arg)
+
+    if torch.cuda.is_available():
+        peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
+        print(f"[sft] Peak CUDA memory allocated: {peak_gb:.2f} GB")
 
     final_dir = args.output_dir / "final"
     final_dir.mkdir(parents=True, exist_ok=True)
     if args.mode == "lora" and args.merge_and_save:
-        print(f"[sft] Merging LoRA adapter into text-only Qwen3_5ForCausalLM at {final_dir}")
-        merged = model.merge_and_unload()
-        merged.save_pretrained(final_dir, safe_serialization=True)
-        # Also keep raw adapter for reference.
+        print(f"[sft] Saving LoRA adapter + merging text-only weights at {final_dir}")
         adapter_dir = args.output_dir / "lora_adapter"
         model.save_pretrained(adapter_dir)
+        merged = model.merge_and_unload()
+        merged.to(torch.bfloat16).save_pretrained(final_dir, safe_serialization=True)
     else:
-        model.save_pretrained(final_dir, safe_serialization=True)
+        model.to(torch.bfloat16).save_pretrained(final_dir, safe_serialization=True)
     tokenizer.save_pretrained(final_dir)
 
     meta = {

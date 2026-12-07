@@ -76,8 +76,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--full-ft", action="store_true", help="Full fine-tune instead of LoRA")
     parser.add_argument("--lora-r", type=int, default=32)
     parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument(
+        "--precision",
+        choices=("auto", "bf16", "fp16"),
+        default="auto",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
+
+
+def _resolve_precision(requested: str) -> tuple[bool, bool]:
+    import torch
+
+    if requested == "bf16":
+        return True, False
+    if requested == "fp16":
+        return False, True
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        print(f"[grpo] Detected CUDA compute capability: sm_{major}{minor}")
+        if major >= 8:
+            return True, False
+        return False, True
+    return False, False
 
 
 def main() -> None:
@@ -88,6 +110,12 @@ def main() -> None:
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
     from trl import GRPOConfig, GRPOTrainer
 
+    use_bf16, use_fp16 = _resolve_precision(args.precision)
+    load_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if use_fp16 else torch.float32)
+    if use_fp16 and args.full_ft:
+        load_dtype = torch.float32
+    print(f"[grpo] Precision config: bf16={use_bf16}, fp16={use_fp16}, load_dtype={load_dtype}")
+
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -96,7 +124,7 @@ def main() -> None:
     print(f"[grpo] Loading Stage-1 text-only model from {args.model_path}")
     model = Qwen3_5ForCausalLM.from_pretrained(
         args.model_path,
-        dtype=torch.bfloat16,
+        dtype=load_dtype,
     )
 
     peft_config = None
@@ -127,7 +155,10 @@ def main() -> None:
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
         warmup_ratio=0.05,
-        bf16=True,
+        max_grad_norm=1.0,
+        bf16=use_bf16,
+        fp16=use_fp16,
+        gradient_checkpointing=args.grad_checkpointing,
         logging_steps=10,
         save_steps=max(50, args.max_steps // 4),
         save_total_limit=4,
@@ -143,6 +174,10 @@ def main() -> None:
         train_dataset=train_ds,
         peft_config=peft_config,
     )
+    if use_fp16 and peft_config is not None:
+        for p in trainer.model.parameters():
+            if p.requires_grad and p.dtype != torch.float32:
+                p.data = p.data.to(torch.float32)
 
     trainer.train()
 
@@ -151,9 +186,9 @@ def main() -> None:
     if peft_config is not None:
         print(f"[grpo] Merging GRPO LoRA adapter into text-only checkpoint at {final_dir}")
         merged = trainer.model.merge_and_unload()
-        merged.save_pretrained(final_dir, safe_serialization=True)
+        merged.to(torch.bfloat16).save_pretrained(final_dir, safe_serialization=True)
     else:
-        trainer.model.save_pretrained(final_dir, safe_serialization=True)
+        trainer.model.to(torch.bfloat16).save_pretrained(final_dir, safe_serialization=True)
     tokenizer.save_pretrained(final_dir)
     print(f"[grpo] Done. Saved text-only GRPO checkpoint to {final_dir}")
 
