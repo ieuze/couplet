@@ -1,5 +1,6 @@
 from couplet_qwen.train.collator import (
     LORA_TARGET_MODULES,
+    build_length_bucketed_indices,
     build_sft_example,
     collate_sft_batch,
 )
@@ -60,3 +61,15 @@ def test_qwen35_exact_lora_target_modules():
     }
     assert set(LORA_TARGET_MODULES) == expected
     assert "in_proj_qkvz" not in LORA_TARGET_MODULES
+
+
+def test_length_bucketing_preserves_all_indices_and_groups_lengths():
+    lengths = [18, 60, 20, 19, 58, 21, 62, 18] * 4
+    order = build_length_bucketed_indices(lengths, batch_size=4, seed=42)
+    assert sorted(order) == list(range(len(lengths)))
+    # Most batches should have low length spread compared to random (62 - 18 = 44).
+    spreads = [
+        max(lengths[i] for i in order[b : b + 4]) - min(lengths[i] for i in order[b : b + 4])
+        for b in range(0, len(order), 4)
+    ]
+    assert sum(spreads) / len(spreads) < 15.0

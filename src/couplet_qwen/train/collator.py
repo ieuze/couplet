@@ -113,3 +113,35 @@ class TorchCoupletSFTCollator:
             "labels": torch.tensor(raw["labels"], dtype=torch.long),
             "attention_mask": torch.tensor(raw["attention_mask"], dtype=torch.long),
         }
+
+
+def build_length_bucketed_indices(
+    lengths: Sequence[int],
+    batch_size: int,
+    seed: int = 42,
+    megabatch_mult: int = 64,
+) -> list[int]:
+    """Group similar-length examples into batches while randomizing batch order.
+
+    Prevents a single long couplet from forcing 3x padding across short 5/7-char batches,
+    replacing `group_by_length` removed in transformers 5.26.
+    """
+    import random
+
+    rng = random.Random(seed)
+    n = len(lengths)
+    if n == 0:
+        return []
+    indices = list(range(n))
+    rng.shuffle(indices)
+
+    mega = max(batch_size, batch_size * megabatch_mult)
+    batches: list[list[int]] = []
+    for start in range(0, n, mega):
+        chunk = indices[start : start + mega]
+        chunk.sort(key=lambda idx: lengths[idx])
+        for b_start in range(0, len(chunk), batch_size):
+            batches.append(chunk[b_start : b_start + batch_size])
+
+    rng.shuffle(batches)
+    return [idx for batch in batches for idx in batch]
