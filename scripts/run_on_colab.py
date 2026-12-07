@@ -118,18 +118,23 @@ print("REMOTE_TRAINING_DONE:", out_root)
 """
 
 
-def probe_gpu(gpus: tuple[str, ...]) -> str | None:
+def probe_gpu(gpus: tuple[str, ...], alloc_timeout_s: int = 35) -> str | None:
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
         tf.write(PROBE_PAYLOAD)
         script_path = Path(tf.name)
     try:
         for gpu in gpus:
-            print(f"[probe] Trying Colab GPU={gpu} ...", flush=True)
-            proc = subprocess.run(
-                ["colab", "run", "--gpu", gpu, "--timeout", "120", str(script_path)],
-                capture_output=True,
-                text=True,
-            )
+            print(f"[probe] Trying Colab GPU={gpu} (timeout={alloc_timeout_s}s) ...", flush=True)
+            try:
+                proc = subprocess.run(
+                    ["colab", "run", "--gpu", gpu, "--timeout", "30", str(script_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=alloc_timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"[probe] {gpu} timed out after {alloc_timeout_s}s during VM allocation")
+                continue
             if proc.returncode == 0 and "COLAB_GPU_OK:" in proc.stdout:
                 line = [ln for ln in proc.stdout.splitlines() if "COLAB_GPU_OK:" in ln][-1]
                 print(f"[probe] SUCCESS on {gpu}: {line}")
