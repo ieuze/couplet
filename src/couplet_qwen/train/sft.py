@@ -134,6 +134,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--max-length", type=int, default=160)
     parser.add_argument("--eval-fraction", type=float, default=0.25)
+    parser.add_argument(
+        "--save-steps",
+        type=int,
+        default=0,
+        help="Override checkpoint save interval in steps (0 = match eval_steps)",
+    )
     parser.add_argument("--optim", type=str, default="adamw_torch_fused")
     parser.add_argument("--grad-checkpointing", action="store_true")
     parser.add_argument("--resume-from-checkpoint", type=str, default=None)
@@ -302,6 +308,8 @@ def main() -> None:
     )
     warmup_steps = max(1, int(total_train_steps * args.warmup_ratio))
 
+    save_steps = args.save_steps if args.save_steps > 0 else eval_steps
+
     training_args = TrainingArguments(
         output_dir=str(args.output_dir),
         num_train_epochs=args.epochs,
@@ -322,8 +330,8 @@ def main() -> None:
         eval_strategy="steps",
         eval_steps=eval_steps,
         save_strategy="steps",
-        save_steps=eval_steps,
-        save_total_limit=6,
+        save_steps=save_steps,
+        save_total_limit=4,
         load_best_model_at_end=False,
         prediction_loss_only=True,
         dataloader_num_workers=2,
