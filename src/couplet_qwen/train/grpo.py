@@ -154,7 +154,7 @@ def main() -> None:
         beta=args.beta,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
+        warmup_steps=max(1, int(args.max_steps * 0.05)),
         max_grad_norm=1.0,
         bf16=use_bf16,
         fp16=use_fp16,

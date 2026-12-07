@@ -294,6 +294,13 @@ def main() -> None:
         # Safe across Turing/PyTorch versions with GradScaler
         optim_name = "adamw_torch"
 
+    total_train_steps = (
+        args.max_steps
+        if args.max_steps > 0
+        else max(1, int(steps_per_epoch * args.epochs))
+    )
+    warmup_steps = max(1, int(total_train_steps * args.warmup_ratio))
+
     training_args = TrainingArguments(
         output_dir=str(args.output_dir),
         num_train_epochs=args.epochs,
@@ -303,7 +310,7 @@ def main() -> None:
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=args.warmup_ratio,
+        warmup_steps=warmup_steps,
         weight_decay=args.weight_decay,
         max_grad_norm=1.0,
         bf16=use_bf16,
