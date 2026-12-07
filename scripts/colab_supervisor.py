@@ -13,6 +13,7 @@ Solves all four real-world Colab CLI failure modes:
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import time
 from pathlib import Path
 
 SESSION = "couplet-train"
+TARGET = "both"
 REPO_DIR = Path("/home/user/repos/couplet-qwen")
 SYNC_DIR = REPO_DIR / "artifacts" / "colab_sync"
 LOG_FILE = SYNC_DIR / "supervisor.log"
@@ -241,6 +243,10 @@ def restore_local_state_to_remote() -> None:
         ("08b_grpo_final.tar.gz", "/content/runs/qwen35_08b", "/content/logs/08b_all.DONE"),
     ]
     for fname, dest_dir, done_flag in restore_map:
+        if TARGET == "08b" and fname.startswith("2b_"):
+            continue
+        if TARGET == "2b" and fname.startswith("08b_"):
+            continue
         local_tar = SYNC_DIR / fname
         if not local_tar.exists():
             continue
@@ -276,12 +282,21 @@ def launch_remote_pipeline(gpu_info: dict[str, object]) -> None:
         sft_08b_args = "--mode full --batch-size 128 --eval-batch-size 128 --grad-accum 1 --max-length 96 --save-steps 1000 --lr 2e-5"
         grpo_2b_args = "--batch-size 16 --grad-accum 2 --num-generations 8"
         grpo_08b_args = "--batch-size 32 --grad-accum 1 --num-generations 8"
+    elif cap_major >= 8 and vram_gb >= 20:
+        # L4 (23GB Ada sm_89): native BF16! Full SFT fits 0.8B comfortably; high-rank BF16 LoRA for 2B.
+        sft_2b_args = "--mode lora --lora-r 64 --lora-alpha 128 --batch-size 32 --eval-batch-size 64 --grad-accum 4 --max-length 64 --save-steps 600 --lr 2e-4"
+        sft_08b_args = "--mode full --batch-size 32 --eval-batch-size 64 --grad-accum 4 --max-length 64 --save-steps 2000 --lr 2e-5 --grad-checkpointing"
+        grpo_2b_args = "--batch-size 8 --grad-accum 2 --num-generations 4 --grad-checkpointing"
+        grpo_08b_args = "--batch-size 8 --grad-accum 2 --num-generations 4 --grad-checkpointing"
     else:
-        # T4 / L4 (15-24GB): proven zero-OOM NO-GC fast_loss LoRA sweet spot
+        # T4 (15GB Turing sm_75): proven zero-OOM NO-GC fast_loss FP16 LoRA sweet spot
         sft_2b_args = "--mode lora --lora-r 64 --lora-alpha 128 --batch-size 16 --eval-batch-size 32 --grad-accum 8 --max-length 64 --save-steps 400 --lr 2e-4"
         sft_08b_args = "--mode lora --lora-r 64 --lora-alpha 128 --batch-size 16 --eval-batch-size 64 --grad-accum 8 --max-length 64 --save-steps 400 --lr 2e-4"
         grpo_2b_args = "--batch-size 4 --grad-accum 4 --num-generations 4 --grad-checkpointing"
         grpo_08b_args = "--batch-size 8 --grad-accum 2 --num-generations 4 --grad-checkpointing"
+
+    skip_2b = "true" if TARGET == "08b" else "false"
+    skip_08b = "true" if TARGET == "2b" else "false"
 
     remote_sh = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -292,7 +307,7 @@ export HF_HUB_DISABLE_TELEMETRY=1
 cd /content/couplet-qwen
 mkdir -p /content/logs /content/runs
 
-if [[ ! -f /content/logs/2b_all.DONE ]]; then
+if [[ "{skip_2b}" != "true" && ! -f /content/logs/2b_all.DONE ]]; then
   if [[ ! -f /content/logs/2b_sft.DONE ]]; then
     echo "================ [2B] STAGE 1: SFT $(date -u) ================"
     couplet-sft \\
@@ -335,7 +350,7 @@ if [[ ! -f /content/logs/2b_all.DONE ]]; then
   touch /content/logs/2b_all.DONE
 fi
 
-if [[ ! -f /content/logs/08b_all.DONE ]]; then
+if [[ "{skip_08b}" != "true" && ! -f /content/logs/08b_all.DONE ]]; then
   if [[ ! -f /content/logs/08b_sft.DONE ]]; then
     echo "================ [0.8B] STAGE 1: SFT $(date -u) ================"
     couplet-sft \\
@@ -412,6 +427,10 @@ else:
 def sync_artifacts_from_remote(status: dict[str, object]) -> None:
     """Stream newly-created checkpoints and completed final models back to local disk via SSH."""
     for tag, remote_sft in [("2b", "/content/runs/qwen35_2b/sft"), ("08b", "/content/runs/qwen35_08b/sft")]:
+        if TARGET == "08b" and tag == "2b":
+            continue
+        if TARGET == "2b" and tag == "08b":
+            continue
         latest_step = int(status.get(f"{tag}_sft_step", 0))  # type: ignore[arg-type]
         step_file = SYNC_DIR / f"{tag}_sft_ckpt.step"
         local_step = int(step_file.read_text().strip()) if step_file.exists() else 0
@@ -525,12 +544,30 @@ print("SLICE_END:" + json.dumps(status, ensure_ascii=False), flush=True)
 
 
 def main() -> None:
+    global SESSION, TARGET, LOG_FILE
+
+    parser = argparse.ArgumentParser(description="Fault-tolerant Colab training supervisor")
+    parser.add_argument("--session", type=str, default="couplet-train")
+    parser.add_argument("--target", choices=("both", "2b", "08b"), default="both")
+    parser.add_argument("--log-name", type=str, default="supervisor.log")
+    args = parser.parse_args()
+
+    SESSION = args.session
+    TARGET = args.target
+    LOG_FILE = SYNC_DIR / args.log_name
+
     SYNC_DIR.mkdir(parents=True, exist_ok=True)
-    log("=== Starting fault-tolerant Colab training supervisor ===")
+    log(f"=== Starting fault-tolerant Colab supervisor (session={SESSION}, target={TARGET}) ===")
 
     while True:
-        if (SYNC_DIR / "2b_grpo_final.tar.gz").exists() and (SYNC_DIR / "08b_grpo_final.tar.gz").exists():
-            log("Both 2B and 0.8B GRPO bundles are already synced locally! Stopping.")
+        done_2b = (SYNC_DIR / "2b_grpo_final.tar.gz").exists()
+        done_08b = (SYNC_DIR / "08b_grpo_final.tar.gz").exists()
+        if (
+            (TARGET == "both" and done_2b and done_08b)
+            or (TARGET == "2b" and done_2b)
+            or (TARGET == "08b" and done_08b)
+        ):
+            log(f"Target '{TARGET}' already synced locally! Stopping.")
             break
 
         try:
