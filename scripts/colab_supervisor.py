@@ -81,31 +81,53 @@ def colab_exec_script(
         path.unlink(missing_ok=True)
 
 
-def colab_download(remote_path: str, local_path: Path, timeout: int = 600) -> bool:
-    local_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = local_path.with_suffix(local_path.suffix + ".part")
+def ssh_download_tar(remote_cwd: str, target_rel: str, local_tar: Path, timeout: int = 900) -> bool:
+    """Stream a remote directory as a tar archive over `colab ssh` (zero RAM buffering)."""
+    local_tar.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = local_tar.with_suffix(local_tar.suffix + ".part")
+    cmd = ["colab", "ssh", "-s", SESSION, "--force", "--", "tar", "-cf", "-", "-C", remote_cwd, target_rel]
     for attempt in range(1, 4):
-        rc, out = run_cmd(
-            ["colab", "download", "-s", SESSION, remote_path, str(tmp_path)],
-            timeout=timeout,
-        )
-        if rc == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
-            tmp_path.replace(local_path)
-            return True
-        log(f"download {remote_path} attempt {attempt} failed (rc={rc}): {out[-200:]}")
+        try:
+            with tmp_path.open("wb") as out_f:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                )
+            if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1024:
+                tmp_path.replace(local_tar)
+                return True
+            err = (proc.stderr or b"").decode(errors="ignore")[-240:]
+            log(f"ssh_download_tar {remote_cwd}/{target_rel} attempt {attempt} failed rc={proc.returncode}: {err}")
+        except subprocess.TimeoutExpired:
+            log(f"ssh_download_tar {remote_cwd}/{target_rel} attempt {attempt} timed out ({timeout}s)")
         time.sleep(3)
     return False
 
 
-def colab_upload(local_path: Path, remote_path: str, timeout: int = 600) -> bool:
+def ssh_upload_tar(local_tar: Path, remote_dest_dir: str, done_flag: str | None = None, timeout: int = 900) -> bool:
+    """Stream a local tar archive directly into a remote directory over `colab ssh`."""
+    tail = f" && touch {done_flag}" if done_flag else ""
+    remote_cmd = f"mkdir -p /content/logs {remote_dest_dir} && tar -xf - -C {remote_dest_dir}{tail}"
+    cmd = ["colab", "ssh", "-s", SESSION, "--force", "--", "bash", "-lc", remote_cmd]
     for attempt in range(1, 4):
-        rc, out = run_cmd(
-            ["colab", "upload", "-s", SESSION, str(local_path), remote_path],
-            timeout=timeout,
-        )
-        if rc == 0:
-            return True
-        log(f"upload {local_path} attempt {attempt} failed (rc={rc}): {out[-200:]}")
+        try:
+            with local_tar.open("rb") as in_f:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=in_f,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                )
+            if proc.returncode == 0:
+                return True
+            err = (proc.stderr or b"").decode(errors="ignore")[-240:]
+            log(f"ssh_upload_tar {local_tar.name} attempt {attempt} failed rc={proc.returncode}: {err}")
+        except subprocess.TimeoutExpired:
+            log(f"ssh_upload_tar {local_tar.name} attempt {attempt} timed out ({timeout}s)")
         time.sleep(3)
     return False
 
@@ -236,19 +258,9 @@ def restore_local_state_to_remote() -> None:
         if fname == "08b_sft_final.tar.gz" and (SYNC_DIR / "08b_grpo_final.tar.gz").exists():
             continue
 
-        remote_tar = f"/content/restore_{fname}"
-        log(f"[restore] Uploading {fname} ({local_tar.stat().st_size / 1e6:.1f} MB) -> {dest_dir}")
-        if not colab_upload(local_tar, remote_tar):
-            raise RuntimeError(f"Failed to upload {fname}")
-        done_cmd = f"touch {done_flag}" if done_flag else "true"
-        ok, out = colab_exec_script(
-            f"import subprocess\n"
-            f"subprocess.run('mkdir -p /content/logs {dest_dir} && tar -xf {remote_tar} -C {dest_dir} && rm -f {remote_tar} && {done_cmd}', shell=True, check=True)\n"
-            f"print('RESTORED_OK')\n",
-            timeout=180,
-        )
-        if not ok:
-            raise RuntimeError(f"Failed to unpack {fname}: {out[-400:]}")
+        log(f"[restore] Streaming {fname} ({local_tar.stat().st_size / 1e6:.1f} MB) -> {dest_dir}")
+        if not ssh_upload_tar(local_tar, dest_dir, done_flag=done_flag):
+            raise RuntimeError(f"Failed to stream-upload {fname}")
         log(f"[restore] Unpacked {fname} cleanly.")
 
 
@@ -398,52 +410,48 @@ else:
 
 
 def sync_artifacts_from_remote(status: dict[str, object]) -> None:
-    """Pull newly-created checkpoints and completed final models back to local disk."""
-    # 1. Sync latest SFT intermediate checkpoint for 2B & 0.8B
+    """Stream newly-created checkpoints and completed final models back to local disk via SSH."""
     for tag, remote_sft in [("2b", "/content/runs/qwen35_2b/sft"), ("08b", "/content/runs/qwen35_08b/sft")]:
         latest_step = int(status.get(f"{tag}_sft_step", 0))  # type: ignore[arg-type]
         step_file = SYNC_DIR / f"{tag}_sft_ckpt.step"
         local_step = int(step_file.read_text().strip()) if step_file.exists() else 0
         if latest_step > local_step and not (SYNC_DIR / f"{tag}_sft_final.tar.gz").exists():
             ckpt_name = f"checkpoint-{latest_step}"
-            remote_tar = f"/content/sync_{tag}_ckpt.tar.gz"
-            log(f"[sync] Packing {tag} {ckpt_name} on remote...")
-            ok, _ = colab_exec_script(
-                f"import subprocess\n"
-                f"subprocess.run('tar -cf {remote_tar} -C {remote_sft} {ckpt_name}', shell=True, check=True)\n"
-                f"print('PACKED')\n",
-                timeout=120,
-            )
-            if ok and colab_download(remote_tar, SYNC_DIR / f"{tag}_sft_ckpt.tar.gz", timeout=300):
+            log(f"[sync] Streaming {tag} {ckpt_name} -> local...")
+            if ssh_download_tar(remote_sft, ckpt_name, SYNC_DIR / f"{tag}_sft_ckpt.tar.gz", timeout=420):
                 step_file.write_text(str(latest_step))
-                colab_exec_script(f"import os; os.path.exists({remote_tar!r}) and os.remove({remote_tar!r})", timeout=30)
                 sz = (SYNC_DIR / f"{tag}_sft_ckpt.tar.gz").stat().st_size / 1e6
                 log(f"[sync] Backed up {tag} {ckpt_name} -> local ({sz:.1f} MB)")
 
-    # 2. Sync completed SFT final + completed GRPO final + eval outputs
     dones = set(status.get("dones", []))  # type: ignore[arg-type]
     for tag, run_dir in [("2b", "/content/runs/qwen35_2b"), ("08b", "/content/runs/qwen35_08b")]:
         if f"{tag}_sft.DONE" in dones and not (SYNC_DIR / f"{tag}_sft_final.tar.gz").exists():
-            remote_tar = f"/content/sync_{tag}_sft_final.tar"
-            log(f"[sync] Packing {tag} SFT final model...")
-            ok, _ = colab_exec_script(
-                f"import subprocess; subprocess.run('tar -cf {remote_tar} -C {run_dir}/sft/final .', shell=True, check=True); print('PACKED')",
-                timeout=180,
-            )
-            if ok and colab_download(remote_tar, SYNC_DIR / f"{tag}_sft_final.tar.gz", timeout=900):
-                colab_exec_script(f"import os; os.path.exists({remote_tar!r}) and os.remove({remote_tar!r})", timeout=30)
-                log(f"[sync] Downloaded {tag}_sft_final.tar.gz")
+            log(f"[sync] Streaming {tag} SFT final model -> local...")
+            if ssh_download_tar(f"{run_dir}/sft/final", ".", SYNC_DIR / f"{tag}_sft_final.tar.gz", timeout=1200):
+                sz = (SYNC_DIR / f"{tag}_sft_final.tar.gz").stat().st_size / 1e6
+                log(f"[sync] Downloaded {tag}_sft_final.tar.gz ({sz:.1f} MB)")
 
         if f"{tag}_all.DONE" in dones and not (SYNC_DIR / f"{tag}_grpo_final.tar.gz").exists():
-            remote_tar = f"/content/sync_{tag}_grpo_bundle.tar"
-            log(f"[sync] Packing {tag} GRPO final model + eval outputs...")
-            ok, _ = colab_exec_script(
-                f"import subprocess; subprocess.run('tar -cf {remote_tar} -C {run_dir} grpo/final eval_sft eval_grpo', shell=True, check=True); print('PACKED')",
-                timeout=180,
-            )
-            if ok and colab_download(remote_tar, SYNC_DIR / f"{tag}_grpo_final.tar.gz", timeout=900):
-                colab_exec_script(f"import os; os.path.exists({remote_tar!r}) and os.remove({remote_tar!r})", timeout=30)
-                log(f"[sync] Downloaded {tag}_grpo_final.tar.gz!")
+            log(f"[sync] Streaming {tag} GRPO final model + eval outputs -> local...")
+            # Stream grpo/final + eval_sft + eval_grpo in one tar call
+            local_tar = SYNC_DIR / f"{tag}_grpo_final.tar.gz"
+            tmp_path = local_tar.with_suffix(".gz.part")
+            cmd = [
+                "colab", "ssh", "-s", SESSION, "--force", "--",
+                "tar", "-cf", "-", "-C", run_dir, "grpo/final", "eval_sft", "eval_grpo",
+            ]
+            for attempt in range(1, 4):
+                try:
+                    with tmp_path.open("wb") as out_f:
+                        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_f, stderr=subprocess.PIPE, timeout=1200)
+                    if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1024:
+                        tmp_path.replace(local_tar)
+                        sz = local_tar.stat().st_size / 1e6
+                        log(f"[sync] Downloaded {tag}_grpo_final.tar.gz ({sz:.1f} MB)!")
+                        break
+                except subprocess.TimeoutExpired:
+                    log(f"[sync] {tag} GRPO bundle stream attempt {attempt} timed out")
+                time.sleep(3)
 
 
 def run_keepalive_slice() -> tuple[bool, dict[str, object]]:
