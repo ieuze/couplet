@@ -166,23 +166,27 @@ async function callHfZeroGpu(upper, reroll) {
     throw new Error(`等待结果失败 (${streamRes.status})`);
   }
   const sseText = await streamRes.text();
+  if (sseText.includes("event: error")) {
+    throw new Error("推理服务暂时繁忙，请稍候重试。");
+  }
   const dataLines = sseText
     .split("\n")
     .filter((ln) => ln.startsWith("data:"))
-    .map((ln) => ln.slice(5).trim());
+    .map((ln) => ln.slice(5).trim())
+    .filter((s) => s && s !== "null");
 
   if (!dataLines.length) {
-    if (sseText.includes("event: error")) {
-      throw new Error("ZeroGPU 免费额度或排队繁忙，请稍候再试。");
-    }
-    throw new Error("未收到有效返回，请重试。");
+    throw new Error("未收到有效返回，请稍候重试。");
   }
   const parsed = JSON.parse(dataLines[dataLines.length - 1]);
   const payload = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (!payload || typeof payload !== "object") {
+    throw new Error("服务返回格式异常，请稍候重试。");
+  }
   if (payload.error) {
     throw new Error(payload.error);
   }
-  return { ...payload, via: "ZeroGPU" };
+  return { ...payload, via: payload.via || "ZeroGPU" };
 }
 
 async function fetchCouplet(upper, reroll = false) {

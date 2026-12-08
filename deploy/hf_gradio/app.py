@@ -1,9 +1,11 @@
-"""HuggingFace ZeroGPU Gradio app for couplet-qwen (AGPL-3.0).
+"""HuggingFace ZeroGPU Gradio app for couplet-qwen with automatic llama.cpp CPU fallback (AGPL-3.0).
 
-Follows ZeroGPU best practices:
-- Loads BF16 Qwen3_5ForCausalLM onto CPU RAM at module startup (never calls .to("cuda") globally).
-- Moves the model to CUDA inside `@spaces.GPU(duration=5)` only during generation.
-- Applies single-shot verifiable-rule fallback matching server/app.py.
+Architecture:
+- Primary path: BF16 Qwen3_5ForCausalLM loaded on CPU RAM at startup, moved to CUDA inside
+  `@spaces.GPU(duration=5)` only during generation (~150-250ms).
+- Zero-quota fallback path: Official prebuilt `llama-server` (AVX2/AVX-512) serving
+  `couplet-qwen3.5-2b-q4_k_m.gguf` on host CPU threads whenever a visitor exhausts their
+  daily anonymous ZeroGPU quota (~400-700ms, unlimited requests).
 """
 
 from __future__ import annotations
@@ -11,7 +13,11 @@ from __future__ import annotations
 import html
 import os
 import random
+import subprocess
 import sys
+import tarfile
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -22,7 +28,9 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 import gradio as gr  # noqa: E402
+import httpx  # noqa: E402
 import torch  # noqa: E402
+from huggingface_hub import hf_hub_download  # noqa: E402
 from transformers import AutoTokenizer, Qwen3_5ForCausalLM  # noqa: E402
 
 from couplet_qwen.prompts import extract_lower_from_completion, format_prompt  # noqa: E402
@@ -43,6 +51,14 @@ except ImportError:  # Local CPU/GPU testing fallback without HF spaces package
     spaces = _DummySpaces()  # type: ignore[assignment]
 
 MODEL_ID = os.environ.get("MODEL_HF_REPO", "ieuze/couplet-qwen3.5-2b")
+GGUF_REPO = os.environ.get("GGUF_HF_REPO", "ieuze/couplet-qwen3.5-2b-gguf")
+GGUF_FILE = os.environ.get("GGUF_HF_FILE", "couplet-qwen3.5-2b-q4_k_m.gguf")
+LLAMA_TARBALL_URL = (
+    "https://github.com/ggml-org/llama.cpp/releases/download/b13056/"
+    "llama-b13056-bin-ubuntu-x64.tar.gz"
+)
+LLAMA_PORT = 18080
+LLAMA_URL = f"http://127.0.0.1:{LLAMA_PORT}"
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
 MAX_UPPER_LEN = 32
 MIN_UPPER_LEN = 2
@@ -52,7 +68,7 @@ EXAMPLES = [
     "魔法少女伊莉雅",
     "模型微调梯度爆炸",
     "开源模型型模源开",
-    "人工智能改变世界",
+    "高并发低延迟高可用",
     "今天中午吃什么",
 ]
 
@@ -68,20 +84,134 @@ model = Qwen3_5ForCausalLM.from_pretrained(
     token=HF_TOKEN,
 )
 model.eval()
-print("[startup] Model loaded to CPU RAM cleanly.", flush=True)
+print("[startup] BF16 model loaded to CPU RAM cleanly.", flush=True)
+
+_llama_ready = threading.Event()
+_llama_proc: subprocess.Popen[bytes] | None = None
 
 
-def _decode_once(
+def _bootstrap_cpu_llama_server() -> None:
+    """Download prebuilt llama-server + Q4_K_M GGUF in background for zero-quota CPU fallback."""
+    global _llama_proc
+    try:
+        cache_dir = Path(tempfile.gettempdir()) / "couplet_llama_cpu"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        bin_dir = cache_dir / "llama-b13056"
+        server_bin = bin_dir / "llama-server"
+
+        if not server_bin.exists():
+            print("[cpu-fallback] Downloading prebuilt llama-server (b13056)...", flush=True)
+            tar_path = cache_dir / "llama.tar.gz"
+            with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+                with client.stream("GET", LLAMA_TARBALL_URL) as resp:
+                    resp.raise_for_status()
+                    with tar_path.open("wb") as f:
+                        for chunk in resp.iter_bytes(65536):
+                            f.write(chunk)
+            with tarfile.open(tar_path, "r:gz") as tf:
+                tf.extractall(cache_dir)
+            tar_path.unlink(missing_ok=True)
+            server_bin.chmod(0o755)
+
+        print(f"[cpu-fallback] Ensuring GGUF {GGUF_REPO}/{GGUF_FILE}...", flush=True)
+        gguf_path = hf_hub_download(
+            repo_id=GGUF_REPO,
+            filename=GGUF_FILE,
+            token=HF_TOKEN,
+        )
+
+        threads = str(min(6, max(2, (os.cpu_count() or 4) // 2)))
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = f"{bin_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        print(f"[cpu-fallback] Starting llama-server (threads={threads})...", flush=True)
+        _llama_proc = subprocess.Popen(
+            [
+                str(server_bin),
+                "--model",
+                gguf_path,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(LLAMA_PORT),
+                "--threads",
+                threads,
+                "--parallel",
+                "2",
+                "--ctx-size",
+                "512",
+                "--no-webui",
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        with httpx.Client(timeout=3.0) as client:
+            for _ in range(60):
+                try:
+                    r = client.get(f"{LLAMA_URL}/health")
+                    if r.status_code == 200:
+                        _llama_ready.set()
+                        print("[cpu-fallback] llama-server READY!", flush=True)
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.5)
+        print("[cpu-fallback] llama-server did not become healthy in time.", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[cpu-fallback] Bootstrap failed: {exc}", flush=True)
+
+
+threading.Thread(target=_bootstrap_cpu_llama_server, daemon=True).start()
+
+
+def _select_best_with_fallback(
+    upper: str,
+    reroll: bool,
+    avoid_set: set[str],
+    use_seed: int,
+    decode_fn: Any,
+) -> tuple[str, Any, bool]:
+    temp1 = 0.85 if reroll else 0.0
+    cand1 = decode_fn(temp1, use_seed)
+    sc1 = evaluate_pair(upper, cand1)
+    rew1, _ = compute_grpo_reward(upper, cand1)
+
+    best_cand, best_sc = cand1, sc1
+    fallback_used = False
+
+    if (not sc1.strict_pass) or (reroll and cand1 in avoid_set):
+        fallback_used = True
+        retry_seed = use_seed + 9973
+        retry_temp = 0.95 if reroll else 0.65
+        cand2 = decode_fn(retry_temp, retry_seed)
+        sc2 = evaluate_pair(upper, cand2)
+        rew2, _ = compute_grpo_reward(upper, cand2)
+
+        prefer_second = False
+        if reroll and cand1 in avoid_set and cand2 not in avoid_set and sc2.length_ok:
+            prefer_second = True
+        elif sc2.strict_pass and not sc1.strict_pass:
+            prefer_second = True
+        elif rew2 > rew1:
+            prefer_second = True
+
+        if prefer_second:
+            best_cand, best_sc = cand2, sc2
+
+    return best_cand, best_sc, fallback_used
+
+
+def _decode_torch(
     prompt: str,
     max_new_tokens: int,
     temperature: float,
-    seed: int | None,
+    seed: int,
     device: str,
 ) -> str:
-    if seed is not None:
-        torch.manual_seed(seed)
-        if device == "cuda":
-            torch.cuda.manual_seed_all(seed)
+    torch.manual_seed(seed)
+    if device == "cuda":
+        torch.cuda.manual_seed_all(seed)
 
     inputs = tokenizer(prompt, return_tensors="pt").to(device)
     gen_kwargs: dict[str, Any] = {
@@ -105,14 +235,115 @@ def _decode_once(
 
 
 @spaces.GPU(duration=5)
+def _generate_on_zerogpu(
+    upper: str,
+    reroll: bool,
+    avoid_set: set[str],
+    use_seed: int,
+) -> dict[str, Any]:
+    global model
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        model = model.to("cuda")
+
+    t0 = time.perf_counter()
+    prompt = format_prompt(upper)
+    max_new_tokens = min(64, max(20, len(upper) * 2 + 8))
+
+    best_cand, best_sc, fb = _select_best_with_fallback(
+        upper,
+        reroll,
+        avoid_set,
+        use_seed,
+        lambda temp, s: _decode_torch(prompt, max_new_tokens, temp, s, device),
+    )
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "upper": upper,
+        "lower": best_cand,
+        "checks": best_sc.to_dict(),
+        "model": MODEL_ID,
+        "latency_ms": latency_ms,
+        "fallback_used": fb,
+        "via": "ZeroGPU" if device == "cuda" else "CPU",
+    }
+
+
+def _generate_on_cpu_llama(
+    upper: str,
+    reroll: bool,
+    avoid_set: set[str],
+    use_seed: int,
+) -> dict[str, Any]:
+    if not _llama_ready.is_set():
+        _llama_ready.wait(timeout=12.0)
+
+    t0 = time.perf_counter()
+    prompt = format_prompt(upper)
+    max_new_tokens = min(64, max(20, len(upper) * 2 + 8))
+
+    if _llama_ready.is_set():
+        with httpx.Client(timeout=30.0) as client:
+
+            def _decode_llama(temp: float, seed: int) -> str:
+                r = client.post(
+                    f"{LLAMA_URL}/completion",
+                    json={
+                        "prompt": prompt,
+                        "n_predict": max_new_tokens,
+                        "temperature": temp,
+                        "top_p": 0.92 if temp > 0.1 else 1.0,
+                        "repeat_penalty": 1.0,
+                        "seed": seed,
+                        "stop": ["\n", "<|endoftext|>"],
+                        "cache_prompt": True,
+                    },
+                )
+                r.raise_for_status()
+                raw = str(r.json().get("content", ""))
+                return normalize_couplet(extract_lower_from_completion(raw))
+
+            best_cand, best_sc, fb = _select_best_with_fallback(
+                upper, reroll, avoid_set, use_seed, _decode_llama
+            )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "upper": upper,
+            "lower": best_cand,
+            "checks": best_sc.to_dict(),
+            "model": "couplet-qwen3.5-2b-q4_k_m",
+            "latency_ms": latency_ms,
+            "fallback_used": fb,
+            "via": "CPU",
+        }
+
+    # Emergency fallback if llama-server failed to download: run BF16 on host CPU directly.
+    best_cand, best_sc, fb = _select_best_with_fallback(
+        upper,
+        reroll,
+        avoid_set,
+        use_seed,
+        lambda temp, s: _decode_torch(prompt, max_new_tokens, temp, s, "cpu"),
+    )
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "upper": upper,
+        "lower": best_cand,
+        "checks": best_sc.to_dict(),
+        "model": MODEL_ID,
+        "latency_ms": latency_ms,
+        "fallback_used": fb,
+        "via": "CPU",
+    }
+
+
 def generate_couplet_core(
     upper_raw: str,
     reroll: bool = False,
     avoid: list[str] | None = None,
     seed: int | None = None,
 ) -> dict[str, Any]:
-    """Generate lower couplet with verifiable-rule single-shot fallback."""
-    global model
+    """Generate lower couplet via ZeroGPU with transparent zero-quota CPU fallback."""
     upper = normalize_couplet(upper_raw or "")
     if len(upper) < MIN_UPPER_LEN or len(upper) > MAX_UPPER_LEN:
         return {
@@ -121,53 +352,14 @@ def generate_couplet_core(
             "lower": "",
         }
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    if device == "cuda":
-        model = model.to("cuda")
-
-    t0 = time.perf_counter()
-    prompt = format_prompt(upper)
-    max_new_tokens = min(64, max(20, len(upper) * 2 + 8))
     avoid_set = {normalize_couplet(x) for x in (avoid or []) if x and x.strip()}
-
     use_seed = seed if seed is not None else (random.randint(1, 2_000_000) if reroll else 42)
-    temp1 = 0.85 if reroll else 0.0
 
-    cand1 = _decode_once(prompt, max_new_tokens, temp1, use_seed, device)
-    sc1 = evaluate_pair(upper, cand1)
-    rew1, _ = compute_grpo_reward(upper, cand1)
-
-    best_cand, best_sc = cand1, sc1
-    fallback_used = False
-
-    if (not sc1.strict_pass) or (reroll and cand1 in avoid_set):
-        fallback_used = True
-        retry_seed = use_seed + 9973
-        retry_temp = 0.95 if reroll else 0.65
-        cand2 = _decode_once(prompt, max_new_tokens, retry_temp, retry_seed, device)
-        sc2 = evaluate_pair(upper, cand2)
-        rew2, _ = compute_grpo_reward(upper, cand2)
-
-        prefer_second = False
-        if reroll and cand1 in avoid_set and cand2 not in avoid_set and sc2.length_ok:
-            prefer_second = True
-        elif sc2.strict_pass and not sc1.strict_pass:
-            prefer_second = True
-        elif rew2 > rew1:
-            prefer_second = True
-
-        if prefer_second:
-            best_cand, best_sc = cand2, sc2
-
-    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-    return {
-        "upper": upper,
-        "lower": best_cand,
-        "checks": best_sc.to_dict(),
-        "model": MODEL_ID,
-        "latency_ms": latency_ms,
-        "fallback_used": fallback_used,
-    }
+    try:
+        return _generate_on_zerogpu(upper, reroll, avoid_set, use_seed)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[fallback] ZeroGPU unavailable ({exc!r}); serving via CPU llama.cpp", flush=True)
+        return _generate_on_cpu_llama(upper, reroll, avoid_set, use_seed)
 
 
 def render_stage_html(result: dict[str, Any]) -> str:
@@ -199,8 +391,9 @@ def render_stage_html(result: dict[str, Any]) -> str:
     meter_pct = round(float(chk.get("meter_score", 0.0)) * 100)
     pills_html += f'<span class="cq-pill neutral">偶位平仄 {meter_pct}%</span>'
 
+    via = html.escape(str(result.get("via", "ZeroGPU")))
     fb_note = " · 规则兜底重采" if result.get("fallback_used") else ""
-    meta = f"{html.escape(str(result['model']))} · {result['latency_ms']} ms{fb_note}"
+    meta = f"{html.escape(str(result['model']))} · {result['latency_ms']} ms · {via}{fb_note}"
 
     return f"""
     <div class="cq-stage">
@@ -252,89 +445,42 @@ CUSTOM_CSS = """
   margin: 0 auto !important;
   font-family: "Songti SC", "Noto Serif SC", "PingFang SC", serif !important;
 }
-.cq-hero {
-  text-align: center;
-  padding: 18px 0 8px;
-}
+.cq-hero { text-align: center; padding: 18px 0 8px; }
 .cq-seal {
-  display: inline-block;
-  border: 2px solid #b52b27;
-  color: #b52b27;
-  font-weight: 700;
-  font-size: 13px;
-  padding: 2px 10px;
-  border-radius: 4px;
-  letter-spacing: 0.2em;
-  margin-bottom: 8px;
+  display: inline-block; border: 2px solid #b52b27; color: #b52b27;
+  font-weight: 700; font-size: 13px; padding: 2px 10px;
+  border-radius: 4px; letter-spacing: 0.2em; margin-bottom: 8px;
 }
-.cq-hero h1 {
-  margin: 4px 0 6px;
-  font-size: 28px;
-  letter-spacing: 0.08em;
-}
-.cq-hero p {
-  margin: 0;
-  font-size: 13.5px;
-  opacity: 0.78;
-}
+.cq-hero h1 { margin: 4px 0 6px; font-size: 28px; letter-spacing: 0.08em; }
+.cq-hero p { margin: 0; font-size: 13.5px; opacity: 0.78; }
 .cq-stage {
   background: linear-gradient(180deg, rgba(181,43,39,0.04), rgba(181,43,39,0.015));
-  border: 1px solid rgba(181,43,39,0.22);
-  border-radius: 12px;
-  padding: 22px 18px 16px;
-  margin-top: 8px;
+  border: 1px solid rgba(181,43,39,0.22); border-radius: 12px;
+  padding: 22px 18px 16px; margin-top: 8px;
 }
-.cq-scrolls {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
+.cq-scrolls { display: flex; flex-direction: column; gap: 12px; }
 .cq-scroll {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  background: rgba(181,43,39,0.08);
-  border-left: 4px solid #b52b27;
-  border-radius: 6px;
-  padding: 12px 16px;
+  display: flex; align-items: center; gap: 14px;
+  background: rgba(181,43,39,0.08); border-left: 4px solid #b52b27;
+  border-radius: 6px; padding: 12px 16px;
 }
 .cq-tag {
-  flex: 0 0 auto;
-  background: #b52b27;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 700;
-  padding: 3px 8px;
-  border-radius: 4px;
-  letter-spacing: 0.12em;
+  flex: 0 0 auto; background: #b52b27; color: #fff;
+  font-size: 12px; font-weight: 700; padding: 3px 8px;
+  border-radius: 4px; letter-spacing: 0.12em;
 }
-.cq-text {
-  font-size: 22px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  line-height: 1.5;
-}
-.cq-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  margin-top: 14px;
-}
+.cq-text { font-size: 22px; font-weight: 600; letter-spacing: 0.1em; line-height: 1.5; }
+.cq-pills { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 14px; }
 .cq-pill {
-  font-family: system-ui, -apple-system, sans-serif;
-  font-size: 12px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  border: 1px solid transparent;
+  font-family: system-ui, -apple-system, sans-serif; font-size: 12px;
+  padding: 3px 9px; border-radius: 999px; border: 1px solid transparent;
 }
 .cq-pill.ok {
-  background: rgba(22, 163, 74, 0.14);
-  color: #16a34a;
+  background: rgba(22, 163, 74, 0.14); color: #16a34a;
   border-color: rgba(22, 163, 74, 0.32);
 }
 .cq-pill.warn {
-  background: rgba(217, 119, 6, 0.14);
-  color: #d97706;
+  background: rgba(217, 119, 6, 0.14); color: #d97706;
   border-color: rgba(217, 119, 6, 0.32);
 }
 .cq-pill.neutral {
@@ -342,35 +488,25 @@ CUSTOM_CSS = """
   border-color: rgba(128, 128, 128, 0.28);
 }
 .cq-meta {
-  margin-top: 10px;
-  font-family: ui-monospace, SFMono-Regular, monospace;
-  font-size: 11.5px;
-  opacity: 0.65;
+  margin-top: 10px; font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11.5px; opacity: 0.65;
 }
 .cq-error {
-  padding: 12px 14px;
-  border-radius: 8px;
-  background: rgba(220, 38, 38, 0.12);
-  color: #dc2626;
-  border: 1px solid rgba(220, 38, 38, 0.3);
+  padding: 12px 14px; border-radius: 8px; background: rgba(220, 38, 38, 0.12);
+  color: #dc2626; border: 1px solid rgba(220, 38, 38, 0.3);
 }
-.cq-footer {
-  text-align: center;
-  margin-top: 18px;
-  font-size: 12px;
-  opacity: 0.68;
-}
+.cq-footer { text-align: center; margin-top: 18px; font-size: 12px; opacity: 0.68; }
 """
 
-with gr.Blocks(title="AI 给您对对联 · Qwen3.5 现代版", css=CUSTOM_CSS) as demo:
+with gr.Blocks(title="AI 给您对对联 · ieuze", css=CUSTOM_CSS) as demo:
     gr.HTML(
         """
         <div class="cq-hero">
           <div class="cq-seal">对联</div>
           <h1>AI 给您对对联</h1>
           <p>
-            致敬九年前的 <a href="https://ai.binwang.me" target="_blank">ai.binwang.me</a> ·
-            Qwen3.5-2B + 可验证格律规则 GRPO（ZeroGPU 免费驱动）
+            独立网页：<a href="https://duilian.ieuze.com" target="_blank">duilian.ieuze.com</a> ·
+            Qwen3.5-2B + 可验证格律规则 GRPO（ZeroGPU + CPU 无额度上限兜底）
           </p>
         </div>
         """
@@ -418,7 +554,6 @@ with gr.Blocks(title="AI 给您对对联 · Qwen3.5 现代版", css=CUSTOM_CSS) 
         api_name=False,
     )
 
-    # Dedicated clean JSON API endpoint for programmatic callers.
     with gr.Accordion("API 调试接口（JSON）", open=False):
         api_in_upper = gr.Textbox(label="upper", value="春风又绿江南岸")
         api_in_reroll = gr.Checkbox(label="reroll", value=False)
@@ -434,10 +569,11 @@ with gr.Blocks(title="AI 给您对对联 · Qwen3.5 现代版", css=CUSTOM_CSS) 
     gr.HTML(
         """
         <div class="cq-footer">
-          开源协议：<a href="https://github.com/ieuze/couplet/blob/main/LICENSE"
+          © 2026 ieuze ·
+          <a href="https://github.com/ieuze/couplet/blob/main/LICENSE"
             target="_blank">AGPL-3.0</a>
-          · 源码：<a href="https://github.com/ieuze/couplet" target="_blank">ieuze/couplet</a>
-          · 数据致谢：<a href="https://huggingface.co/datasets/wb14123/couplet"
+          · <a href="https://github.com/ieuze/couplet" target="_blank">ieuze/couplet</a>
+          · <a href="https://huggingface.co/datasets/wb14123/couplet"
             target="_blank">wb14123/couplet</a>
         </div>
         """
