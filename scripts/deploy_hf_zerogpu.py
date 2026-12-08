@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import httpx
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, get_token
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,9 +21,9 @@ def _read_token(token_file: str | None) -> str:
         tok = Path(token_file).read_text(encoding="utf-8").strip()
         if tok:
             return tok
-    tok = os.environ.get("HF_TOKEN", "").strip()
+    tok = (os.environ.get("HF_TOKEN") or get_token() or "").strip()
     if not tok:
-        raise SystemExit("ERROR: Provide --token-file or set HF_TOKEN.")
+        raise SystemExit("ERROR: Provide --token-file, set HF_TOKEN, or run `hf auth login`.")
     return tok
 
 
@@ -141,6 +141,11 @@ def main() -> None:
     parser.add_argument("--space-name", type=str, default="couplet")
     parser.add_argument("--public", action="store_true")
     parser.add_argument("--skip-model-upload", action="store_true")
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=REPO_ROOT / "artifacts" / "models" / "qwen35_2b_v2" / "grpo" / "final",
+    )
     parser.add_argument("--wait", action="store_true")
     parser.add_argument("--wait-timeout", type=int, default=900)
     args = parser.parse_args()
@@ -157,7 +162,7 @@ def main() -> None:
         upload_bf16_model(
             api=api,
             repo_id=model_repo,
-            model_dir=REPO_ROOT / "artifacts" / "models" / "qwen35_2b" / "grpo" / "final",
+            model_dir=args.model_dir,
             private=private,
         )
 

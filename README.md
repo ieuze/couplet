@@ -10,7 +10,7 @@
 ## 核心亮点
 
 - **纯文本紧凑主干**：通过 `Qwen3_5ForCausalLM` 剥离视觉编码器，保留高效 Gated DeltaNet + GQA 混合主干（2B → **1.88B / Q4_K_M 1.19 GiB**；0.8B → **0.75B / Q4_K_M 499 MiB**）。
-- **两阶段后训练（SFT → GRPO）**：在零泄漏清洗的 76.2 万条 `wb14123/couplet` 上完成 1.0 epoch SFT，再通过 600 步可验证格律奖励 GRPO（字数对齐、标点对齐、重字/回文拓扑镜像、同位不重字、含 300+ 古入声字修正的平仄对立）大幅拉升严格通过率与现代泛化。
+- **三阶段 v2 后训练（SFT → 持续 SFT → GRPO v2）**：在零泄漏清洗的 76.2 万条 `wb14123/couplet` 上完成 Stage 1 SFT 后，2B 主模型进一步经历 Stage 1.5 持续 SFT（含 35,000 条真实翻转「平→仄」对联、Token-Split 自蒸馏及 15% BPE-dropout）与 1,000 步可验证格律奖励 GRPO v2，显著提升现代联脚平仄对立（59%→83% 裸贪心 / 91% FastAPI）并从权重层面根治三字含「的」BPE 合并漏字问题（留出集裸贪心字数对齐 **100%**）。
 - **全面超越两代历史基线**：800 条严格匿名成对盲评（`gemini-4-hydrogen-low`）与自动化硬规则双双大幅领先 2017 年 `ai.binwang.me`（seq2seq）与 2022 年 `hululuzhu/chinese-couplet-t5-mengzi-finetune`（T5）。
 - **零月费长寿部署**：`llama.cpp` AVX2 容器在 **2 vCPU / 4 GB RAM** 下冷启仅 **2.0s**、整机内存 **1.1 GB**、端到端 P50 **793 ms**（`0.8B` 仅 **369 ms**），支持 **HuggingFace Spaces 免费 CPU Docker** 直出网页或搭配 **Cloudflare Pages/Worker** 边缘 KV 缓存与限流。
 
@@ -25,7 +25,7 @@
 | `binwang-2017`（线上 API） | Seq2Seq | 87.0% | 0.862 | 44.0% | 0.641 | 459 ms |
 | `t5-2022`（Mengzi T5） | ~250M | 79.5% | 0.921 | 29.0% | 0.564 | 266 ms |
 | **`Qwen3.5-0.8B-GRPO` `Q4_K_M`（FastAPI）** | 0.75B / 499 MiB | **94.0%** | **0.952** | **55.0%** | 0.697 | **369 ms** |
-| **`Qwen3.5-2B-GRPO` `Q4_K_M`（FastAPI）** | 1.88B / 1.19 GiB | **96.5%** | **0.951** | **56.0%** | **0.735** | **793 ms** |
+| **`Qwen3.5-2B-GRPO v2` `Q4_K_M`（FastAPI）** | 1.88B / 1.19 GiB | **97.0%** | **0.959** | **86.0%** | **0.768** | **810 ms** |
 
 ### 2. 三裁判匿名成对盲评胜率（2,400 次判别，Fleiss' κ = 0.665）
 
