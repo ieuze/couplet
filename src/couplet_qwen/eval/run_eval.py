@@ -255,7 +255,7 @@ def compare_eval_dirs(dirs: list[Path]) -> str:
             continue
         m = json.loads(meta_path.read_text(encoding="utf-8"))
         name = m["model_name"]
-        for split_key in ("classical", "modern"):
+        for split_key in ("classical", "modern", "de_bpe"):
             s = m.get(split_key)
             if not s or not s.get("count"):
                 continue
@@ -291,6 +291,7 @@ def main() -> None:
     parser.add_argument("--model-name", type=str, default="model")
     parser.add_argument("--classical-file", type=Path, default=None)
     parser.add_argument("--modern-file", type=Path, default=Path("data/test_modern.jsonl"))
+    parser.add_argument("--de-bpe-file", type=Path, default=None)
     parser.add_argument("--classical-limit", type=int, default=None)
     parser.add_argument("--modern-limit", type=int, default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("eval_outputs/run"))
@@ -337,6 +338,15 @@ def main() -> None:
             m_items,
             predict_fn,
             args.output_dir / "predictions_modern.jsonl",
+            resume=not args.no_resume,
+        )
+
+    if args.de_bpe_file and args.de_bpe_file.exists():
+        d_items = _load_eval_items(args.de_bpe_file)
+        _, metrics["de_bpe"] = evaluate_split(
+            d_items,
+            predict_fn,
+            args.output_dir / "predictions_de_bpe.jsonl",
             resume=not args.no_resume,
         )
 

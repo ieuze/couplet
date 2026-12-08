@@ -1,5 +1,6 @@
 from couplet_qwen.rules import (
     compute_grpo_reward,
+    compute_grpo_reward_v2,
     evaluate_pair,
     get_tones,
     normalize_couplet,
@@ -70,3 +71,20 @@ def test_grpo_reward_ordering_and_bounds():
     assert bd_good["r_format"] == 0.5
     assert r_good > r_bad_len
     assert r_good > r_leak
+
+
+def test_grpo_reward_v2_stronger_tone_length_and_strict_bonus():
+    # Ping-ending modern upper ('忧' = ping): lower ending in ze ('度' = ze) beats ping ('方')
+    r_ok, bd_ok = compute_grpo_reward_v2("本地部署隐私无忧", "全球通联信息有度")
+    r_bad_tone, bd_bad_tone = compute_grpo_reward_v2("本地部署隐私无忧", "全球通联信息有方")
+    r_short, bd_short = compute_grpo_reward_v2("没有名字的怪物", "难为情关美人")
+
+    assert -2.5 <= r_ok <= 2.5
+    assert -2.5 <= r_bad_tone <= 2.5
+    assert -2.5 <= r_short <= 2.5
+    assert bd_ok["r_strict"] == 0.3
+    assert bd_bad_tone["r_strict"] == 0.0
+    # End-tone delta + strict bonus gives a large, unmistakable RL gradient
+    assert (r_ok - r_bad_tone) >= 0.9
+    assert bd_short["r_length"] == -0.4
+    assert r_ok > r_bad_tone > r_short

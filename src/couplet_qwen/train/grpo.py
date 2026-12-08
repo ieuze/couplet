@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from couplet_qwen.prompts import format_prompt
-from couplet_qwen.rules import compute_grpo_reward
+from couplet_qwen.rules import compute_grpo_reward, compute_grpo_reward_v2
 from couplet_qwen.train.collator import LORA_TARGET_MODULES
 
 
@@ -26,11 +26,21 @@ def _extract_completion_text(completion: Any) -> str:
 
 
 def couplet_rule_reward(completions: list[Any], upper: list[str], **kwargs: Any) -> list[float]:
-    """TRL-compatible verifiable reward function backed by `couplet_qwen.rules`."""
+    """TRL-compatible verifiable reward function backed by `couplet_qwen.rules` (v1)."""
     rewards: list[float] = []
     for comp, u in zip(completions, upper):
         text = _extract_completion_text(comp)
         score, _ = compute_grpo_reward(u, text)
+        rewards.append(score)
+    return rewards
+
+
+def couplet_rule_reward_v2(completions: list[Any], upper: list[str], **kwargs: Any) -> list[float]:
+    """TRL-compatible v2 verifiable reward (stronger tone, length, repeat, strict bonus)."""
+    rewards: list[float] = []
+    for comp, u in zip(completions, upper):
+        text = _extract_completion_text(comp)
+        score, _ = compute_grpo_reward_v2(u, text)
         rewards.append(score)
     return rewards
 
@@ -81,6 +91,12 @@ def parse_args() -> argparse.Namespace:
         "--precision",
         choices=("auto", "bf16", "fp16"),
         default="auto",
+    )
+    parser.add_argument(
+        "--reward-version",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Verifiable reward profile (v1=original, v2=stronger tone/length/repeat/strict)",
     )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -166,10 +182,13 @@ def main() -> None:
         seed=args.seed,
     )
 
+    reward_fn = couplet_rule_reward_v2 if args.reward_version == "v2" else couplet_rule_reward
+    print(f"[grpo] Using verifiable reward profile: {args.reward_version}")
+
     trainer = GRPOTrainer(
         model=model,
         processing_class=tokenizer,
-        reward_funcs=[couplet_rule_reward],
+        reward_funcs=[reward_fn],
         args=grpo_cfg,
         train_dataset=train_ds,
         peft_config=peft_config,

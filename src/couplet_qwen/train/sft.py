@@ -9,7 +9,13 @@ import random
 from pathlib import Path
 from typing import Any
 
-from couplet_qwen.prompts import extract_lower_from_completion, format_prompt
+from couplet_qwen.prompts import (
+    PROMPT_PREFIX,
+    PROMPT_SEP,
+    build_split_upper_token_ids,
+    extract_lower_from_completion,
+    format_prompt,
+)
 from couplet_qwen.rules import evaluate_pair
 from couplet_qwen.train.collator import (
     LORA_TARGET_MODULES,
@@ -70,6 +76,8 @@ def _build_hf_dataset(
     rows: list[dict[str, str]],
     tokenizer: Any,
     max_length: int,
+    char_split_prob: float = 0.0,
+    seed: int = 42,
 ) -> Any:
     from datasets import Dataset
 
@@ -77,12 +85,36 @@ def _build_hf_dataset(
     if eos_id is None:
         raise ValueError("Tokenizer must define `eos_token_id`")
 
+    prefix_ids = tokenizer.encode(PROMPT_PREFIX, add_special_tokens=False)
+    sep_ids = tokenizer.encode(PROMPT_SEP, add_special_tokens=False)
+    rng = random.Random(seed)
+    piece_cache: dict[int, str] = {}
+
+    def _tok_with_pieces(text: str) -> list[tuple[int, str | None]]:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        out: list[tuple[int, str | None]] = []
+        for tid in ids:
+            piece = piece_cache.get(tid)
+            if piece is None:
+                piece = tokenizer.decode(
+                    [tid], skip_special_tokens=False, clean_up_tokenization_spaces=False
+                )
+                piece_cache[tid] = piece
+            out.append((tid, piece))
+        return out
+
     def _encode_batch(batch: dict[str, list[str]]) -> dict[str, list[list[int]]]:
         prompts = [format_prompt(u) for u in batch["upper"]]
         p_enc = tokenizer(prompts, add_special_tokens=False)["input_ids"]
         t_enc = tokenizer(batch["lower"], add_special_tokens=False)["input_ids"]
         out_ids, out_labels, out_masks = [], [], []
-        for p_ids, t_ids in zip(p_enc, t_enc):
+        for u, p_ids, t_ids in zip(batch["upper"], p_enc, t_enc):
+            if char_split_prob > 0.0 and rng.random() < char_split_prob:
+                split_u_ids, modified = build_split_upper_token_ids(
+                    u, _tok_with_pieces, split_all_cjk=True
+                )
+                if modified:
+                    p_ids = [*prefix_ids, *split_u_ids, *sep_ids]
             ex = build_sft_example(p_ids, t_ids, eos_token_id=eos_id, max_length=max_length)
             out_ids.append(ex["input_ids"])
             out_labels.append(ex["labels"])
@@ -117,6 +149,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional v2 synthetic modern couplets JSONL to mix into training",
     )
     parser.add_argument("--mix-modern-repeat", type=int, default=1)
+    parser.add_argument(
+        "--char-split-prob",
+        type=float,
+        default=0.0,
+        help="Probability of splitting multi-char CJK tokens in upper prompt (v2 BPE-dropout)",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--mode", choices=("full", "lora"), default="full")
     parser.add_argument("--lora-r", type=int, default=64)
@@ -255,7 +293,13 @@ def main() -> None:
         train_rows = train_rows[: args.max_train_samples]
 
     val_rows = _load_jsonl_pairs(args.val_file)
-    train_ds = _build_hf_dataset(train_rows, tokenizer, args.max_length)
+    train_ds = _build_hf_dataset(
+        train_rows,
+        tokenizer,
+        args.max_length,
+        char_split_prob=args.char_split_prob,
+        seed=args.seed,
+    )
     val_ds = _build_hf_dataset(val_rows, tokenizer, args.max_length)
 
     lr = args.lr if args.lr is not None else (2e-4 if args.mode == "lora" else 2e-5)

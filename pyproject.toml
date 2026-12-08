@@ -47,6 +47,7 @@ dev = [
 
 [project.scripts]
 couplet-prepare = "couplet_qwen.data.prepare:main"
+couplet-prepare-v2 = "couplet_qwen.data.prepare_v2:main"
 couplet-sft = "couplet_qwen.train.sft:main"
 couplet-grpo = "couplet_qwen.train.grpo:main"
 couplet-eval = "couplet_qwen.eval.run_eval:main"

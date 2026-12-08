@@ -359,3 +359,75 @@ def compute_grpo_reward(upper: str, raw_completion: str) -> tuple[float, dict[st
         "total": round(total, 4),
     }
     return round(total, 4), breakdown
+
+
+def compute_grpo_reward_v2(upper: str, raw_completion: str) -> tuple[float, dict[str, float]]:
+    """v2 composite verifiable reward in [-2.5, +2.5] targeting v1's modern failure modes.
+
+    Key upgrades over v1:
+      - Stronger end-tone opposition (+0.35 / -0.35 vs ±0.10) to fix ping->ze modern uppers.
+      - Harsher length distance penalty (-0.40/char) to punish BPE 6-char collapse on 'XX的'/'的XX'.
+      - Stronger repeat topology mirroring (+0.45 / -0.35) and anti-copying (-0.25/collision).
+      - Explicit +0.30 strict-pass bonus when every hard constraint holds simultaneously.
+    """
+    u = normalize_couplet(upper)
+    stripped = raw_completion.strip()
+
+    has_extra_lines = "\n" in stripped
+    has_prefix_leak = any(stripped.startswith(p) for p in ("下联：", "下联:", "上联：", "上联:"))
+    d = normalize_couplet(stripped.split("\n", 1)[0])
+    score = evaluate_pair(u, d)
+
+    if not d or not score.cjk_clean_ok or has_extra_lines or has_prefix_leak:
+        r_format = -1.0
+    else:
+        r_format = 0.4
+
+    len_diff = abs(len(u) - len(d))
+    if len_diff == 0 and len(d) > 0:
+        r_length = 0.6
+    else:
+        r_length = max(-1.2, -0.4 * len_diff)
+
+    if score.length_ok:
+        r_punct = 0.2 if score.punct_ok else -0.25
+    else:
+        r_punct = 0.0
+
+    if score.has_upper_repeat:
+        r_repeat = 0.45 if score.repeat_mirror_ok else -0.35
+    else:
+        r_repeat = 0.1 if score.repeat_mirror_ok else -0.25
+
+    if score.length_ok:
+        if score.same_pos_collisions == 0:
+            r_no_copy = 0.25
+        else:
+            r_no_copy = max(-0.8, -0.25 * score.same_pos_collisions)
+    else:
+        r_no_copy = 0.0
+
+    if score.length_ok and score.punct_ok:
+        end_part = 0.35 if score.end_tone_ok else -0.35
+        meter_part = 0.15 * (2.0 * score.meter_score - 1.0)
+        r_meter = round(end_part + meter_part, 4)
+    else:
+        r_meter = 0.0
+
+    r_strict = 0.3 if (score.strict_pass and r_format > 0) else 0.0
+
+    total = max(
+        -2.5,
+        min(2.5, r_format + r_length + r_punct + r_repeat + r_no_copy + r_meter + r_strict),
+    )
+    breakdown = {
+        "r_format": round(r_format, 4),
+        "r_length": round(r_length, 4),
+        "r_punct": round(r_punct, 4),
+        "r_repeat": round(r_repeat, 4),
+        "r_no_copy": round(r_no_copy, 4),
+        "r_meter": round(r_meter, 4),
+        "r_strict": round(r_strict, 4),
+        "total": round(total, 4),
+    }
+    return round(total, 4), breakdown
