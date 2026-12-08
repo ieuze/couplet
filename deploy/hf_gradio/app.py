@@ -2,7 +2,7 @@
 
 Follows ZeroGPU best practices:
 - Loads BF16 Qwen3_5ForCausalLM onto CPU RAM at module startup (never calls .to("cuda") globally).
-- Moves the model to CUDA inside `@spaces.GPU(duration=15)` only during generation.
+- Moves the model to CUDA inside `@spaces.GPU(duration=5)` only during generation.
 - Applies single-shot verifiable-rule fallback matching server/app.py.
 """
 
@@ -34,7 +34,7 @@ except ImportError:  # Local CPU/GPU testing fallback without HF spaces package
 
     class _DummySpaces:
         @staticmethod
-        def GPU(duration: int = 15):  # noqa: N802
+        def GPU(duration: int = 5):  # noqa: N802
             def _decorator(fn):
                 return fn
 
@@ -104,7 +104,7 @@ def _decode_once(
     return normalize_couplet(extract_lower_from_completion(raw))
 
 
-@spaces.GPU(duration=15)
+@spaces.GPU(duration=5)
 def generate_couplet_core(
     upper_raw: str,
     reroll: bool = False,
