@@ -3,77 +3,155 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AI 给您对对联 · Qwen3.5 现代版</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <meta name="theme-color" content="#261a12" />
+  <title>对联 · Ieuze Shen</title>
+  <meta
+    name="description"
+    content="AI 给您对对联 — 致敬 ai.binwang.me，基于 Qwen3.5-2B 与王斌数据集两阶段后训练（SFT + GRPO），免费 ZeroGPU 驱动。"
+  />
+  <link rel="icon" type="image/png" sizes="32x32" href="https://ieuze.com/favicon-32.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..700;1,400..600&family=IM+Fell+English:ital@0;1&family=LXGW+WenKai:wght@400;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
 </head>
-<body>
-  <main class="container">
-    <header class="hero">
-      <div class="seal">对联</div>
-      <h1>AI 给您对对联</h1>
-      <p class="subtitle">
-        致敬九年前的 <a href="https://ai.binwang.me" target="_blank" rel="noopener">ai.binwang.me</a>，
-        基于 Qwen3.5 与王斌数据集两阶段后训练，免费 CPU 驱动
-      </p>
-    </header>
+<body data-hour="afternoon">
+  <div class="stage" aria-hidden="true"></div>
+  <a class="skip-link" href="#main">跳到正文</a>
 
-    <section class="input-card">
-      <form id="couplet-form" class="form-row">
-        <input
-          id="upper-input"
-          type="text"
-          maxlength="32"
-          placeholder="请输入上联（2–32字），例如：魔法少女伊莉雅"
-          autocomplete="off"
-          required
-        />
-        <button id="submit-btn" type="submit" class="btn primary">对下联</button>
-      </form>
-
-      <div class="examples" aria-label="示例上联">
-        <span class="examples-label">试试看：</span>
-        <button type="button" class="chip" data-upper="春风又绿江南岸">春风又绿江南岸</button>
-        <button type="button" class="chip" data-upper="魔法少女伊莉雅">魔法少女伊莉雅</button>
-        <button type="button" class="chip" data-upper="模型微调梯度爆炸">模型微调梯度爆炸</button>
-        <button type="button" class="chip" data-upper="开源模型型模源开">开源模型型模源开</button>
-        <button type="button" class="chip" data-upper="人工智能改变世界">人工智能改变世界</button>
-        <button type="button" class="chip" data-upper="今天中午吃什么">今天中午吃什么</button>
+  <header class="site-header">
+    <div class="wrap header-bar">
+      <a href="https://ieuze.com/zh/" class="wordmark" aria-label="ieuze，首页">ieuze</a>
+      <nav aria-label="主导航" class="nav">
+        <ul>
+          <li><a href="https://ieuze.com/zh/projects/" class="quiet">项目</a></li>
+          <li><a href="https://ieuze.com/zh/timeline/" class="quiet">时间线</a></li>
+          <li><a href="https://ieuze.com/zh/blog/" class="quiet">博客</a></li>
+          <li><a href="./" class="quiet" aria-current="page">对联</a></li>
+        </ul>
+      </nav>
+      <div class="tools">
+        <button
+          id="hour-toggle"
+          type="button"
+          class="quiet tool-btn"
+          aria-label="切换白昼与烛夜主题"
+          title="切换白昼 / 烛夜"
+        >烛夜</button>
       </div>
+    </div>
+  </header>
 
-      <p id="status-msg" class="status hidden" role="status"></p>
-    </section>
-
-    <section id="result-area" class="couplet-stage hidden" aria-live="polite">
-      <div class="scrolls">
-        <div class="scroll">
-          <div class="scroll-tag">上联</div>
-          <div id="upper-display" class="scroll-text"></div>
+  <main id="main" tabindex="-1">
+    <article class="leaf page">
+      <header class="page-head">
+        <div class="initial" aria-hidden="true">聯</div>
+        <div class="head-copy">
+          <p class="t-label">AI 给您对对联 · Qwen3.5</p>
+          <h1 class="t-title">对对联</h1>
+          <p class="t-lede">
+            致敬九年前的
+            <a class="link" href="https://ai.binwang.me" target="_blank" rel="noopener">ai.binwang.me</a>，
+            以 Qwen3.5-2B 纯文本主干与王斌数据集两阶段后训练，免费 ZeroGPU 驱动。
+          </p>
         </div>
-        <div class="scroll">
-          <div class="scroll-tag">下联</div>
-          <div id="lower-display" class="scroll-text"></div>
+      </header>
+
+      <div class="orn" aria-hidden="true"></div>
+
+      <section class="desk" aria-label="输入上联">
+        <form id="couplet-form" class="form-row">
+          <label class="sr-only" for="upper-input">上联（2–32字）</label>
+          <input
+            id="upper-input"
+            type="text"
+            maxlength="32"
+            placeholder="请题上联（2–32 字），如：模型微调梯度爆炸"
+            autocomplete="off"
+            required
+          />
+          <button id="submit-btn" type="submit" class="btn-seal">对下联</button>
+        </form>
+
+        <div class="examples" aria-label="示例上联">
+          <span class="examples-label">试对</span>
+          <button type="button" class="chip" data-upper="春风又绿江南岸">春风又绿江南岸</button>
+          <button type="button" class="chip" data-upper="魔法少女伊莉雅">魔法少女伊莉雅</button>
+          <button type="button" class="chip" data-upper="模型微调梯度爆炸">模型微调梯度爆炸</button>
+          <button type="button" class="chip" data-upper="开源模型型模源开">开源模型型模源开</button>
+          <button type="button" class="chip" data-upper="高并发低延迟高可用">高并发低延迟高可用</button>
+          <button type="button" class="chip" data-upper="今天中午吃什么">今天中午吃什么</button>
         </div>
-      </div>
 
-      <div class="actions">
-        <button id="reroll-btn" type="button" class="btn secondary">换一条</button>
-        <button id="copy-btn" type="button" class="btn ghost">复制对联</button>
-      </div>
+        <p id="status-msg" class="status hidden" role="status"></p>
+      </section>
 
-      <div id="checks-bar" class="checks-bar"></div>
-      <div id="meta-line" class="meta-line"></div>
-    </section>
+      <section id="result-area" class="couplet-stage hidden" aria-live="polite">
+        <div class="stage-bar">
+          <span class="t-label">楹联成句</span>
+          <div class="stage-actions">
+            <button id="layout-btn" type="button" class="quiet-btn" title="切换竖排春联或横排手卷">
+              横排手卷
+            </button>
+            <span class="dot" aria-hidden="true">·</span>
+            <button id="reroll-btn" type="button" class="quiet-btn">换一条</button>
+            <span class="dot" aria-hidden="true">·</span>
+            <button id="copy-btn" type="button" class="quiet-btn">复制</button>
+          </div>
+        </div>
 
-    <footer class="footer">
-      <p>
-        开源协议：<a href="https://github.com/ieuze/couplet/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0</a>
-        ·
-        源码：<a href="https://github.com/ieuze/couplet" target="_blank" rel="noopener">ieuze/couplet</a>
-        ·
-        数据致谢：<a href="https://huggingface.co/datasets/wb14123/couplet" target="_blank" rel="noopener">wb14123/couplet</a>
-      </p>
-    </footer>
+        <div id="scrolls" class="scrolls vertical">
+          <div class="scroll scroll-upper">
+            <span class="scroll-cap" aria-hidden="true">上聯</span>
+            <p id="upper-display" class="scroll-text"></p>
+          </div>
+          <div class="scroll scroll-lower">
+            <span class="scroll-cap" aria-hidden="true">下聯</span>
+            <p id="lower-display" class="scroll-text"></p>
+          </div>
+        </div>
+
+        <div id="checks-bar" class="checks-bar" aria-label="格律检验"></div>
+        <p id="meta-line" class="meta-line t-caption"></p>
+      </section>
+
+      <div class="orn" aria-hidden="true"></div>
+
+      <section class="colophon" aria-label="模型与协议说明">
+        <div class="entry">
+          <div class="margin t-label">关于模型</div>
+          <div class="main">
+            <p class="t-body">
+              由 <code>Qwen3.5-2B-Base</code> 剥离视觉编码器后的 1.88B 纯文本主干出发，在零泄漏清洗的 76.2 万条
+              <a class="link" href="https://huggingface.co/datasets/wb14123/couplet" target="_blank" rel="noopener">wb14123/couplet</a>
+              上完成 SFT 与 600 步可验证格律规则 GRPO（字数、标点、复字回文镜像、同位不重字及含古入声字表的平仄对立）。
+            </p>
+            <p class="t-meta colophon-stats">
+              古典 Strict <strong>96.5%</strong> <span class="dot">·</span>
+              三裁判盲评胜 2017 经典版 <strong>86.0%</strong>（现代） / <strong>68.5%</strong>（古典） <span class="dot">·</span>
+              每人每日享独立免费 ZeroGPU 额度
+            </p>
+          </div>
+        </div>
+      </section>
+    </article>
   </main>
-  <script src="/app.js"></script>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <p class="t-meta">© 2026 沈悠然 · 遵循 AGPL-3.0 开源</p>
+      <ul class="t-meta">
+        <li><a class="quiet" href="https://ieuze.com/zh/">主页</a></li>
+        <li><a class="quiet" href="https://github.com/ieuze/couplet" target="_blank" rel="noopener">源码</a></li>
+        <li><a class="quiet" href="https://huggingface.co/spaces/ieuze/couplet" target="_blank" rel="noopener">HF Space</a></li>
+        <li><a class="quiet" href="https://github.com/ieuze/couplet/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0</a></li>
+      </ul>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
 </body>
 </html>
