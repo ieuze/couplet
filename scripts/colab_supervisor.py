@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501
 """Fault-tolerant Colab training supervisor for couplet-qwen.
 
 Solves all four real-world Colab CLI failure modes:
@@ -87,7 +88,20 @@ def ssh_download_tar(remote_cwd: str, target_rel: str, local_tar: Path, timeout:
     """Stream a remote directory as a tar archive over `colab ssh` (zero RAM buffering)."""
     local_tar.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = local_tar.with_suffix(local_tar.suffix + ".part")
-    cmd = ["colab", "ssh", "-s", SESSION, "--force", "--", "tar", "-cf", "-", "-C", remote_cwd, target_rel]
+    cmd = [
+        "colab",
+        "ssh",
+        "-s",
+        SESSION,
+        "--force",
+        "--",
+        "tar",
+        "-cf",
+        "-",
+        "-C",
+        remote_cwd,
+        target_rel,
+    ]
     for attempt in range(1, 4):
         try:
             with tmp_path.open("wb") as out_f:
@@ -102,14 +116,20 @@ def ssh_download_tar(remote_cwd: str, target_rel: str, local_tar: Path, timeout:
                 tmp_path.replace(local_tar)
                 return True
             err = (proc.stderr or b"").decode(errors="ignore")[-240:]
-            log(f"ssh_download_tar {remote_cwd}/{target_rel} attempt {attempt} failed rc={proc.returncode}: {err}")
+            log(
+                f"ssh_download_tar {remote_cwd}/{target_rel} attempt {attempt} failed rc={proc.returncode}: {err}"
+            )
         except subprocess.TimeoutExpired:
-            log(f"ssh_download_tar {remote_cwd}/{target_rel} attempt {attempt} timed out ({timeout}s)")
+            log(
+                f"ssh_download_tar {remote_cwd}/{target_rel} attempt {attempt} timed out ({timeout}s)"
+            )
         time.sleep(3)
     return False
 
 
-def ssh_upload_tar(local_tar: Path, remote_dest_dir: str, done_flag: str | None = None, timeout: int = 900) -> bool:
+def ssh_upload_tar(
+    local_tar: Path, remote_dest_dir: str, done_flag: str | None = None, timeout: int = 900
+) -> bool:
     """Stream a local tar archive directly into a remote directory over `colab ssh`."""
     tail = f" && touch {done_flag}" if done_flag else ""
     remote_cmd = f"mkdir -p /content/logs {remote_dest_dir} && tar -xf - -C {remote_dest_dir}{tail}"
@@ -127,7 +147,9 @@ def ssh_upload_tar(local_tar: Path, remote_dest_dir: str, done_flag: str | None 
             if proc.returncode == 0:
                 return True
             err = (proc.stderr or b"").decode(errors="ignore")[-240:]
-            log(f"ssh_upload_tar {local_tar.name} attempt {attempt} failed rc={proc.returncode}: {err}")
+            log(
+                f"ssh_upload_tar {local_tar.name} attempt {attempt} failed rc={proc.returncode}: {err}"
+            )
         except subprocess.TimeoutExpired:
             log(f"ssh_upload_tar {local_tar.name} attempt {attempt} timed out ({timeout}s)")
         time.sleep(3)
@@ -238,7 +260,11 @@ def restore_local_state_to_remote() -> None:
         ("2b_sft_final.tar.gz", "/content/runs/qwen35_2b/sft/final", "/content/logs/2b_sft.DONE"),
         ("2b_sft_ckpt.tar.gz", "/content/runs/qwen35_2b/sft", None),
         ("2b_grpo_final.tar.gz", "/content/runs/qwen35_2b", "/content/logs/2b_all.DONE"),
-        ("08b_sft_final.tar.gz", "/content/runs/qwen35_08b/sft/final", "/content/logs/08b_sft.DONE"),
+        (
+            "08b_sft_final.tar.gz",
+            "/content/runs/qwen35_08b/sft/final",
+            "/content/logs/08b_sft.DONE",
+        ),
         ("08b_sft_ckpt.tar.gz", "/content/runs/qwen35_08b/sft", None),
         ("08b_grpo_final.tar.gz", "/content/runs/qwen35_08b", "/content/logs/08b_all.DONE"),
     ]
@@ -252,11 +278,13 @@ def restore_local_state_to_remote() -> None:
             continue
         # Skip restoring intermediate SFT ckpt if final SFT or all-DONE already exists
         if fname == "2b_sft_ckpt.tar.gz" and (
-            (SYNC_DIR / "2b_sft_final.tar.gz").exists() or (SYNC_DIR / "2b_grpo_final.tar.gz").exists()
+            (SYNC_DIR / "2b_sft_final.tar.gz").exists()
+            or (SYNC_DIR / "2b_grpo_final.tar.gz").exists()
         ):
             continue
         if fname == "08b_sft_ckpt.tar.gz" and (
-            (SYNC_DIR / "08b_sft_final.tar.gz").exists() or (SYNC_DIR / "08b_grpo_final.tar.gz").exists()
+            (SYNC_DIR / "08b_sft_final.tar.gz").exists()
+            or (SYNC_DIR / "08b_grpo_final.tar.gz").exists()
         ):
             continue
         if fname == "2b_sft_final.tar.gz" and (SYNC_DIR / "2b_grpo_final.tar.gz").exists():
@@ -426,7 +454,10 @@ else:
 
 def sync_artifacts_from_remote(status: dict[str, object]) -> None:
     """Stream newly-created checkpoints and completed final models back to local disk via SSH."""
-    for tag, remote_sft in [("2b", "/content/runs/qwen35_2b/sft"), ("08b", "/content/runs/qwen35_08b/sft")]:
+    for tag, remote_sft in [
+        ("2b", "/content/runs/qwen35_2b/sft"),
+        ("08b", "/content/runs/qwen35_08b/sft"),
+    ]:
         if TARGET == "08b" and tag == "2b":
             continue
         if TARGET == "2b" and tag == "08b":
@@ -437,7 +468,9 @@ def sync_artifacts_from_remote(status: dict[str, object]) -> None:
         if latest_step > local_step and not (SYNC_DIR / f"{tag}_sft_final.tar.gz").exists():
             ckpt_name = f"checkpoint-{latest_step}"
             log(f"[sync] Streaming {tag} {ckpt_name} -> local...")
-            if ssh_download_tar(remote_sft, ckpt_name, SYNC_DIR / f"{tag}_sft_ckpt.tar.gz", timeout=420):
+            if ssh_download_tar(
+                remote_sft, ckpt_name, SYNC_DIR / f"{tag}_sft_ckpt.tar.gz", timeout=420
+            ):
                 step_file.write_text(str(latest_step))
                 sz = (SYNC_DIR / f"{tag}_sft_ckpt.tar.gz").stat().st_size / 1e6
                 log(f"[sync] Backed up {tag} {ckpt_name} -> local ({sz:.1f} MB)")
@@ -446,7 +479,9 @@ def sync_artifacts_from_remote(status: dict[str, object]) -> None:
     for tag, run_dir in [("2b", "/content/runs/qwen35_2b"), ("08b", "/content/runs/qwen35_08b")]:
         if f"{tag}_sft.DONE" in dones and not (SYNC_DIR / f"{tag}_sft_final.tar.gz").exists():
             log(f"[sync] Streaming {tag} SFT final model -> local...")
-            if ssh_download_tar(f"{run_dir}/sft/final", ".", SYNC_DIR / f"{tag}_sft_final.tar.gz", timeout=1200):
+            if ssh_download_tar(
+                f"{run_dir}/sft/final", ".", SYNC_DIR / f"{tag}_sft_final.tar.gz", timeout=1200
+            ):
                 sz = (SYNC_DIR / f"{tag}_sft_final.tar.gz").stat().st_size / 1e6
                 log(f"[sync] Downloaded {tag}_sft_final.tar.gz ({sz:.1f} MB)")
 
@@ -456,14 +491,36 @@ def sync_artifacts_from_remote(status: dict[str, object]) -> None:
             local_tar = SYNC_DIR / f"{tag}_grpo_final.tar.gz"
             tmp_path = local_tar.with_suffix(".gz.part")
             cmd = [
-                "colab", "ssh", "-s", SESSION, "--force", "--",
-                "tar", "-cf", "-", "-C", run_dir, "grpo/final", "eval_sft", "eval_grpo",
+                "colab",
+                "ssh",
+                "-s",
+                SESSION,
+                "--force",
+                "--",
+                "tar",
+                "-cf",
+                "-",
+                "-C",
+                run_dir,
+                "grpo/final",
+                "eval_sft",
+                "eval_grpo",
             ]
             for attempt in range(1, 4):
                 try:
                     with tmp_path.open("wb") as out_f:
-                        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_f, stderr=subprocess.PIPE, timeout=1200)
-                    if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1024:
+                        proc = subprocess.run(
+                            cmd,
+                            stdin=subprocess.DEVNULL,
+                            stdout=out_f,
+                            stderr=subprocess.PIPE,
+                            timeout=1200,
+                        )
+                    if (
+                        proc.returncode == 0
+                        and tmp_path.exists()
+                        and tmp_path.stat().st_size > 1024
+                    ):
                         tmp_path.replace(local_tar)
                         sz = local_tar.stat().st_size / 1e6
                         log(f"[sync] Downloaded {tag}_grpo_final.tar.gz ({sz:.1f} MB)!")
@@ -582,7 +639,9 @@ def main() -> None:
                 if not ok:
                     log("[warn] Keepalive slice lost connection; verifying session health...")
                     if not session_alive():
-                        log("[warn] VM was reclaimed! Re-allocating & resuming from local backup...")
+                        log(
+                            "[warn] VM was reclaimed! Re-allocating & resuming from local backup..."
+                        )
                         break
                     time.sleep(5)
                     continue

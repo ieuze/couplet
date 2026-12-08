@@ -12,6 +12,8 @@ def test_server_happy_path():
 
     client = TestClient(create_app(generate_fn=fake_gen))
     assert client.get("/health").json()["status"] == "ok"
+    assert client.get("/").status_code == 200
+    assert "AI 给您对对联" in client.get("/").text
 
     resp = client.post("/api/couplet", json={"upper": "春风又绿江南岸"})
     assert resp.status_code == 200

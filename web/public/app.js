@@ -57,7 +57,18 @@ async function fetchCouplet(upper, reroll = false, attempt = 0) {
       }),
     });
     const cacheStatus = res.headers.get("X-Cache") || "MISS";
-    const data = await res.json();
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 4) {
+        setStatus(`免费推理容器正在唤醒（约 10–25 秒），请稍候自动重试…（第 ${attempt + 1}/4 次）`, true);
+        await new Promise((r) => setTimeout(r, 5000));
+        return fetchCouplet(upper, reroll, attempt + 1);
+      }
+      setStatus(`服务响应异常 (${res.status})`, true);
+      return;
+    }
 
     if (res.status === 503 && data.error === "waking_up" && attempt < 4) {
       setStatus(`${data.message}（第 ${attempt + 1}/4 次重试）`, true);

@@ -73,7 +73,9 @@ def _make_api_predictor(endpoint: str, mode: str = "app") -> Callable[[str], str
             "prompt": format_prompt(upper),
             "n_predict": max(24, len(upper) * 2 + 8),
             "temperature": 0.0,
+            "repeat_penalty": 1.0,
             "stop": ["\n", "<|endoftext|>"],
+            "cache_prompt": True,
         }
         resp = client.post(f"{endpoint}/completion", json=payload)
         resp.raise_for_status()

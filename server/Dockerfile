@@ -37,6 +37,7 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY server ./server
+COPY web/public ./web/public
 
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir ".[serve]" huggingface-hub \
@@ -49,7 +50,7 @@ ENV HOME=/home/user \
     PORT=7860 \
     LLAMA_THREADS=2 \
     LLAMA_PARALLEL=2 \
-    LLAMA_CTX_SIZE=256 \
+    LLAMA_CTX_SIZE=512 \
     MODEL_PATH=/data/model.gguf
 
 EXPOSE 7860

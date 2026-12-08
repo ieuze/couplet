@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import random
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from couplet_qwen.prompts import extract_lower_from_completion, format_prompt
@@ -61,8 +63,8 @@ async def _default_llama_generate(
         "prompt": prompt,
         "n_predict": max_tokens,
         "temperature": temperature,
-        "top_p": 0.92 if temperature > 0.1 else 0.9,
-        "repeat_penalty": 1.06 if temperature > 0.1 else 1.02,
+        "top_p": 0.92 if temperature > 0.1 else 1.0,
+        "repeat_penalty": 1.0,
         "stop": ["\n", "<|endoftext|>"],
         "cache_prompt": True,
     }
@@ -122,7 +124,7 @@ def create_app(generate_fn: GenerateFn | None = None) -> FastAPI:
 
         default_seed = random.randint(1, 2_000_000) if req.reroll else 42
         seed = req.seed if req.seed is not None else default_seed
-        temp = 0.85 if req.reroll else 0.05
+        temp = 0.85 if req.reroll else 0.0
 
         raw1 = await gen_fn(prompt, temp, seed, max_tokens)
         cand1 = normalize_couplet(extract_lower_from_completion(raw1))
@@ -172,6 +174,10 @@ def create_app(generate_fn: GenerateFn | None = None) -> FastAPI:
             latency_ms=latency_ms,
             fallback_used=fallback_used,
         )
+
+    web_dir = Path(__file__).resolve().parent.parent / "web" / "public"
+    if web_dir.is_dir():
+        app.mount("/", StaticFiles(directory=str(web_dir), html=True), name="static")
 
     return app
 

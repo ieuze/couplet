@@ -4,7 +4,7 @@ set -euo pipefail
 MODEL_PATH="${MODEL_PATH:-/data/model.gguf}"
 THREADS="${LLAMA_THREADS:-2}"
 PARALLEL="${LLAMA_PARALLEL:-2}"
-CTX_SIZE="${LLAMA_CTX_SIZE:-256}"
+CTX_SIZE="${LLAMA_CTX_SIZE:-512}"
 PORT="${PORT:-7860}"
 
 if [[ ! -f "${MODEL_PATH}" ]]; then
