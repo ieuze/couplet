@@ -506,8 +506,15 @@ code {
   height: 0.65rem;
 }
 
-.info-wrap:hover .info-bubble,
-.info-wrap:focus-within .info-bubble,
+@media (hover: hover) {
+  .info-wrap:hover .info-bubble {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+}
+
 .info-wrap.open .info-bubble {
   opacity: 1;
   visibility: visible;

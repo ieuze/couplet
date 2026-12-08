@@ -57,17 +57,23 @@ hourToggle.addEventListener("click", () => {
 
 /* --- Tap toggle for mobile/touch users (hover works automatically on desktop) --- */
 if (infoWrap && infoTrigger) {
+  const closeInfo = () => {
+    infoWrap.classList.remove("open");
+    infoTrigger.setAttribute("aria-expanded", "false");
+  };
   infoTrigger.addEventListener("click", (e) => {
     e.stopPropagation();
     const isOpen = infoWrap.classList.toggle("open");
     infoTrigger.setAttribute("aria-expanded", String(isOpen));
+    if (!isOpen) infoTrigger.blur();
   });
   document.addEventListener("click", (e) => {
-    if (!infoWrap.contains(e.target)) {
-      infoWrap.classList.remove("open");
-      infoTrigger.setAttribute("aria-expanded", "false");
-    }
+    if (!infoWrap.contains(e.target)) closeInfo();
   });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeInfo();
+  });
+  upperInput.addEventListener("focus", closeInfo);
 }
 
 /* --- Vertical / Horizontal scroll layout --- */
