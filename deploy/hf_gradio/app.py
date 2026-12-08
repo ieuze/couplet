@@ -1,0 +1,448 @@
+"""HuggingFace ZeroGPU Gradio app for couplet-qwen (AGPL-3.0).
+
+Follows ZeroGPU best practices:
+- Loads BF16 Qwen3_5ForCausalLM onto CPU RAM at module startup (never calls .to("cuda") globally).
+- Moves the model to CUDA inside `@spaces.GPU(duration=15)` only during generation.
+- Applies single-shot verifiable-rule fallback matching server/app.py.
+"""
+
+from __future__ import annotations
+
+import html
+import os
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# Ensure bundled `src/couplet_qwen` is importable inside HF Space root.
+_SRC_DIR = Path(__file__).resolve().parent / "src"
+if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+import gradio as gr  # noqa: E402
+import torch  # noqa: E402
+from transformers import AutoTokenizer, Qwen3_5ForCausalLM  # noqa: E402
+
+from couplet_qwen.prompts import extract_lower_from_completion, format_prompt  # noqa: E402
+from couplet_qwen.rules import compute_grpo_reward, evaluate_pair, normalize_couplet  # noqa: E402
+
+try:
+    import spaces
+except ImportError:  # Local CPU/GPU testing fallback without HF spaces package
+
+    class _DummySpaces:
+        @staticmethod
+        def GPU(duration: int = 15):  # noqa: N802
+            def _decorator(fn):
+                return fn
+
+            return _decorator
+
+    spaces = _DummySpaces()  # type: ignore[assignment]
+
+MODEL_ID = os.environ.get("MODEL_HF_REPO", "ieuze/couplet-qwen3.5-2b")
+HF_TOKEN = os.environ.get("HF_TOKEN") or None
+MAX_UPPER_LEN = 32
+MIN_UPPER_LEN = 2
+
+EXAMPLES = [
+    "春风又绿江南岸",
+    "魔法少女伊莉雅",
+    "模型微调梯度爆炸",
+    "开源模型型模源开",
+    "人工智能改变世界",
+    "今天中午吃什么",
+]
+
+print(f"[startup] Loading tokenizer & BF16 model '{MODEL_ID}' onto CPU RAM...", flush=True)
+tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, token=HF_TOKEN)
+if tokenizer.pad_token_id is None:
+    tokenizer.pad_token = tokenizer.eos_token
+
+model = Qwen3_5ForCausalLM.from_pretrained(
+    MODEL_ID,
+    dtype=torch.bfloat16,
+    device_map="cpu",
+    token=HF_TOKEN,
+)
+model.eval()
+print("[startup] Model loaded to CPU RAM cleanly.", flush=True)
+
+
+def _decode_once(
+    prompt: str,
+    max_new_tokens: int,
+    temperature: float,
+    seed: int | None,
+    device: str,
+) -> str:
+    if seed is not None:
+        torch.manual_seed(seed)
+        if device == "cuda":
+            torch.cuda.manual_seed_all(seed)
+
+    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    gen_kwargs: dict[str, Any] = {
+        "max_new_tokens": max_new_tokens,
+        "pad_token_id": tokenizer.pad_token_id,
+        "eos_token_id": tokenizer.eos_token_id,
+    }
+    if temperature <= 0.05:
+        gen_kwargs["do_sample"] = False
+    else:
+        gen_kwargs["do_sample"] = True
+        gen_kwargs["temperature"] = temperature
+        gen_kwargs["top_p"] = 0.92
+
+    with torch.inference_mode():
+        out = model.generate(**inputs, **gen_kwargs)
+
+    gen_ids = out[0][inputs["input_ids"].shape[1] :]
+    raw = tokenizer.decode(gen_ids, skip_special_tokens=True)
+    return normalize_couplet(extract_lower_from_completion(raw))
+
+
+@spaces.GPU(duration=15)
+def generate_couplet_core(
+    upper_raw: str,
+    reroll: bool = False,
+    avoid: list[str] | None = None,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Generate lower couplet with verifiable-rule single-shot fallback."""
+    global model
+    upper = normalize_couplet(upper_raw or "")
+    if len(upper) < MIN_UPPER_LEN or len(upper) > MAX_UPPER_LEN:
+        return {
+            "error": f"上联长度需在 {MIN_UPPER_LEN} 到 {MAX_UPPER_LEN} 字之间。",
+            "upper": upper,
+            "lower": "",
+        }
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        model = model.to("cuda")
+
+    t0 = time.perf_counter()
+    prompt = format_prompt(upper)
+    max_new_tokens = min(64, max(20, len(upper) * 2 + 8))
+    avoid_set = {normalize_couplet(x) for x in (avoid or []) if x and x.strip()}
+
+    use_seed = seed if seed is not None else (random.randint(1, 2_000_000) if reroll else 42)
+    temp1 = 0.85 if reroll else 0.0
+
+    cand1 = _decode_once(prompt, max_new_tokens, temp1, use_seed, device)
+    sc1 = evaluate_pair(upper, cand1)
+    rew1, _ = compute_grpo_reward(upper, cand1)
+
+    best_cand, best_sc = cand1, sc1
+    fallback_used = False
+
+    if (not sc1.strict_pass) or (reroll and cand1 in avoid_set):
+        fallback_used = True
+        retry_seed = use_seed + 9973
+        retry_temp = 0.95 if reroll else 0.65
+        cand2 = _decode_once(prompt, max_new_tokens, retry_temp, retry_seed, device)
+        sc2 = evaluate_pair(upper, cand2)
+        rew2, _ = compute_grpo_reward(upper, cand2)
+
+        prefer_second = False
+        if reroll and cand1 in avoid_set and cand2 not in avoid_set and sc2.length_ok:
+            prefer_second = True
+        elif sc2.strict_pass and not sc1.strict_pass:
+            prefer_second = True
+        elif rew2 > rew1:
+            prefer_second = True
+
+        if prefer_second:
+            best_cand, best_sc = cand2, sc2
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "upper": upper,
+        "lower": best_cand,
+        "checks": best_sc.to_dict(),
+        "model": MODEL_ID,
+        "latency_ms": latency_ms,
+        "fallback_used": fallback_used,
+    }
+
+
+def render_stage_html(result: dict[str, Any]) -> str:
+    if result.get("error"):
+        err = html.escape(str(result["error"]))
+        return f'<div class="cq-error">{err}</div>'
+
+    upper = html.escape(result["upper"])
+    lower = html.escape(result["lower"])
+    chk = result["checks"]
+
+    pills = [
+        ("字数对齐", chk["length_ok"]),
+        ("标点对齐", chk["punct_ok"]),
+    ]
+    if chk["has_upper_repeat"]:
+        pills.append(("重字镜像", chk["repeat_mirror_ok"]))
+    pills.extend(
+        [
+            ("同位不重字", chk["no_same_pos_char"]),
+            ("联脚平仄", chk["end_tone_ok"]),
+        ]
+    )
+
+    pills_html = "".join(
+        f'<span class="cq-pill {"ok" if ok else "warn"}">{label} {"✓" if ok else "△"}</span>'
+        for label, ok in pills
+    )
+    meter_pct = round(float(chk.get("meter_score", 0.0)) * 100)
+    pills_html += f'<span class="cq-pill neutral">偶位平仄 {meter_pct}%</span>'
+
+    fb_note = " · 规则兜底重采" if result.get("fallback_used") else ""
+    meta = f"{html.escape(str(result['model']))} · {result['latency_ms']} ms{fb_note}"
+
+    return f"""
+    <div class="cq-stage">
+      <div class="cq-scrolls">
+        <div class="cq-scroll">
+          <div class="cq-tag">上联</div>
+          <div class="cq-text">{upper}</div>
+        </div>
+        <div class="cq-scroll">
+          <div class="cq-tag">下联</div>
+          <div class="cq-text">{lower}</div>
+        </div>
+      </div>
+      <div class="cq-pills">{pills_html}</div>
+      <div class="cq-meta">{meta}</div>
+    </div>
+    """
+
+
+def on_submit(upper: str) -> tuple[str, str, list[str], dict[str, Any]]:
+    res = generate_couplet_core(upper, reroll=False, avoid=[])
+    stage = render_stage_html(res)
+    if res.get("error"):
+        return stage, "", [], res
+    return stage, res["upper"], [res["lower"]], res
+
+
+def on_reroll(
+    upper_input: str, current_upper: str, seen_lowers: list[str]
+) -> tuple[str, str, list[str], dict[str, Any]]:
+    target = normalize_couplet(upper_input or current_upper or "")
+    avoid = list(seen_lowers) if target == current_upper else []
+    res = generate_couplet_core(target, reroll=True, avoid=avoid)
+    stage = render_stage_html(res)
+    if res.get("error"):
+        return stage, current_upper, seen_lowers, res
+    new_seen = avoid if res["lower"] in avoid else [*avoid, res["lower"]]
+    return stage, res["upper"], new_seen[-8:], res
+
+
+def api_couplet(upper: str, reroll: bool = False) -> dict[str, Any]:
+    """Programmatic JSON API endpoint exposed via Gradio `/gradio_api/call/couplet`."""
+    return generate_couplet_core(upper, reroll=reroll, avoid=[])
+
+
+CUSTOM_CSS = """
+.gradio-container {
+  max-width: 760px !important;
+  margin: 0 auto !important;
+  font-family: "Songti SC", "Noto Serif SC", "PingFang SC", serif !important;
+}
+.cq-hero {
+  text-align: center;
+  padding: 18px 0 8px;
+}
+.cq-seal {
+  display: inline-block;
+  border: 2px solid #b52b27;
+  color: #b52b27;
+  font-weight: 700;
+  font-size: 13px;
+  padding: 2px 10px;
+  border-radius: 4px;
+  letter-spacing: 0.2em;
+  margin-bottom: 8px;
+}
+.cq-hero h1 {
+  margin: 4px 0 6px;
+  font-size: 28px;
+  letter-spacing: 0.08em;
+}
+.cq-hero p {
+  margin: 0;
+  font-size: 13.5px;
+  opacity: 0.78;
+}
+.cq-stage {
+  background: linear-gradient(180deg, rgba(181,43,39,0.04), rgba(181,43,39,0.015));
+  border: 1px solid rgba(181,43,39,0.22);
+  border-radius: 12px;
+  padding: 22px 18px 16px;
+  margin-top: 8px;
+}
+.cq-scrolls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cq-scroll {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: rgba(181,43,39,0.08);
+  border-left: 4px solid #b52b27;
+  border-radius: 6px;
+  padding: 12px 16px;
+}
+.cq-tag {
+  flex: 0 0 auto;
+  background: #b52b27;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 4px;
+  letter-spacing: 0.12em;
+}
+.cq-text {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  line-height: 1.5;
+}
+.cq-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 14px;
+}
+.cq-pill {
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+.cq-pill.ok {
+  background: rgba(22, 163, 74, 0.14);
+  color: #16a34a;
+  border-color: rgba(22, 163, 74, 0.32);
+}
+.cq-pill.warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: #d97706;
+  border-color: rgba(217, 119, 6, 0.32);
+}
+.cq-pill.neutral {
+  background: rgba(128, 128, 128, 0.12);
+  border-color: rgba(128, 128, 128, 0.28);
+}
+.cq-meta {
+  margin-top: 10px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11.5px;
+  opacity: 0.65;
+}
+.cq-error {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(220, 38, 38, 0.12);
+  color: #dc2626;
+  border: 1px solid rgba(220, 38, 38, 0.3);
+}
+.cq-footer {
+  text-align: center;
+  margin-top: 18px;
+  font-size: 12px;
+  opacity: 0.68;
+}
+"""
+
+with gr.Blocks(title="AI 给您对对联 · Qwen3.5 现代版", css=CUSTOM_CSS) as demo:
+    gr.HTML(
+        """
+        <div class="cq-hero">
+          <div class="cq-seal">对联</div>
+          <h1>AI 给您对对联</h1>
+          <p>
+            致敬九年前的 <a href="https://ai.binwang.me" target="_blank">ai.binwang.me</a> ·
+            Qwen3.5-2B + 可验证格律规则 GRPO（ZeroGPU 免费驱动）
+          </p>
+        </div>
+        """
+    )
+
+    state_upper = gr.State("")
+    state_seen = gr.State([])
+
+    with gr.Row():
+        upper_box = gr.Textbox(
+            label="上联（2–32字）",
+            placeholder="请输入上联，例如：模型微调梯度爆炸",
+            max_lines=1,
+            scale=5,
+        )
+    with gr.Row():
+        submit_btn = gr.Button("对下联", variant="primary", scale=2)
+        reroll_btn = gr.Button("换一条", variant="secondary", scale=1)
+
+    gr.Examples(
+        examples=[[x] for x in EXAMPLES],
+        inputs=[upper_box],
+        label="试试看（点击填入）",
+    )
+
+    stage_html = gr.HTML()
+    raw_json = gr.JSON(visible=False)
+
+    submit_btn.click(
+        fn=on_submit,
+        inputs=[upper_box],
+        outputs=[stage_html, state_upper, state_seen, raw_json],
+        api_name=False,
+    )
+    upper_box.submit(
+        fn=on_submit,
+        inputs=[upper_box],
+        outputs=[stage_html, state_upper, state_seen, raw_json],
+        api_name=False,
+    )
+    reroll_btn.click(
+        fn=on_reroll,
+        inputs=[upper_box, state_upper, state_seen],
+        outputs=[stage_html, state_upper, state_seen, raw_json],
+        api_name=False,
+    )
+
+    # Dedicated clean JSON API endpoint for programmatic callers.
+    with gr.Accordion("API 调试接口（JSON）", open=False):
+        api_in_upper = gr.Textbox(label="upper", value="春风又绿江南岸")
+        api_in_reroll = gr.Checkbox(label="reroll", value=False)
+        api_btn = gr.Button("调用 /api/couplet")
+        api_out = gr.JSON(label="response")
+        api_btn.click(
+            fn=api_couplet,
+            inputs=[api_in_upper, api_in_reroll],
+            outputs=[api_out],
+            api_name="couplet",
+        )
+
+    gr.HTML(
+        """
+        <div class="cq-footer">
+          开源协议：<a href="https://github.com/ieuze/couplet/blob/main/LICENSE"
+            target="_blank">AGPL-3.0</a>
+          · 源码：<a href="https://github.com/ieuze/couplet" target="_blank">ieuze/couplet</a>
+          · 数据致谢：<a href="https://huggingface.co/datasets/wb14123/couplet"
+            target="_blank">wb14123/couplet</a>
+        </div>
+        """
+    )
+
+
+if __name__ == "__main__":
+    demo.queue(default_concurrency_limit=4).launch()

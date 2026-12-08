@@ -197,14 +197,40 @@ def main() -> None:
     print(f"[hf] Authenticated as '{me['name']}' (target namespace='{ns}', private={private})")
 
     repo_2b = f"{ns}/couplet-qwen3.5-2b-gguf"
+    # 1. Upload 2B Q4_K_M first so the Docker Space can start building & downloading right away.
     upload_model_repo(
         api=api,
         repo_id=repo_2b,
         gguf_dir=REPO_ROOT / "artifacts" / "gguf" / "qwen35_2b_grpo",
         model_card=REPO_ROOT / "deploy" / "hf" / "MODEL_CARD_2B.md",
         private=private,
-        include_q8=not args.skip_q8,
+        include_q8=False,
     )
+
+    # 2. Deploy Docker Space immediately so cloud build runs in parallel with remaining uploads.
+    space_id = f"{ns}/{args.space_name}"
+    direct_host = deploy_space(
+        api=api,
+        space_id=space_id,
+        model_repo_id=repo_2b,
+        model_filename="couplet-qwen3.5-2b-q4_k_m.gguf",
+        model_name="couplet-qwen3.5-2b-q4_k_m",
+        private=private,
+        token=token,
+    )
+
+    # 3. Upload 2B Q8_0 and 0.8B GGUF repo while the Space builds in the background.
+    if not args.skip_q8:
+        q8_2b = REPO_ROOT / "artifacts" / "gguf" / "qwen35_2b_grpo" / "couplet-qwen3.5-2b-q8_0.gguf"
+        if q8_2b.exists():
+            print(f"[hf] Uploading {q8_2b.name} -> {repo_2b}...")
+            api.upload_file(
+                path_or_fileobj=str(q8_2b),
+                path_in_repo=q8_2b.name,
+                repo_id=repo_2b,
+                repo_type="model",
+                commit_message="Upload Q8_0 GGUF",
+            )
 
     if not args.skip_08b:
         repo_08b = f"{ns}/couplet-qwen3.5-0.8b-gguf"
@@ -216,17 +242,6 @@ def main() -> None:
             private=private,
             include_q8=not args.skip_q8,
         )
-
-    space_id = f"{ns}/{args.space_name}"
-    direct_host = deploy_space(
-        api=api,
-        space_id=space_id,
-        model_repo_id=repo_2b,
-        model_filename="couplet-qwen3.5-2b-q4_k_m.gguf",
-        model_name="couplet-qwen3.5-2b-q4_k_m",
-        private=private,
-        token=token,
-    )
 
     if args.wait:
         wait_for_space(api, space_id, direct_host, token, timeout_s=args.wait_timeout)

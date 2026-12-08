@@ -1,0 +1,5 @@
+transformers>=5.2.0
+accelerate>=1.2.0
+safetensors>=0.4.5
+pypinyin>=0.53.0
+pydantic>=2.7.0
