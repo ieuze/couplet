@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,8 @@ import time
 from pathlib import Path
 
 SESSION = "couplet-v2"
+V1_HF_REPO = "ieuze/couplet-qwen3.5-2b-v1-sft-base"
+COLAB_BIN = shutil.which("colab") or str(Path.home() / ".local" / "bin" / "colab")
 REPO_DIR = Path(__file__).resolve().parent.parent
 V1_SYNC_DIR = REPO_DIR / "artifacts" / "colab_sync"
 SYNC_DIR = V1_SYNC_DIR / "v2"
@@ -62,7 +66,7 @@ def colab_exec_script(
     try:
         out = ""
         for attempt in range(1, retries + 1):
-            cmd = ["colab", "exec", "-s", SESSION, "--timeout", str(max(25, timeout - 15))]
+            cmd = [COLAB_BIN, "exec", "-s", SESSION, "--timeout", str(max(25, timeout - 15))]
             if env_vars:
                 for k, v in env_vars.items():
                     cmd.extend(["--env", f"{k}={v}"])
@@ -83,7 +87,7 @@ def ssh_download_tar(remote_cwd: str, target_rel: str, local_tar: Path, timeout:
     local_tar.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = local_tar.with_suffix(local_tar.suffix + ".part")
     cmd = [
-        "colab",
+        COLAB_BIN,
         "ssh",
         "-s",
         SESSION,
@@ -122,7 +126,7 @@ def ssh_upload_tar(
 ) -> bool:
     tail = f" && touch {done_flag}" if done_flag else ""
     remote_cmd = f"mkdir -p /content/logs {remote_dest_dir} && tar -xf - -C {remote_dest_dir}{tail}"
-    cmd = ["colab", "ssh", "-s", SESSION, "--force", "--", "bash", "-lc", remote_cmd]
+    cmd = [COLAB_BIN, "ssh", "-s", SESSION, "--force", "--", "bash", "-lc", remote_cmd]
     for attempt in range(1, 4):
         try:
             with local_tar.open("rb") as in_f:
@@ -144,19 +148,19 @@ def ssh_upload_tar(
 
 
 def session_alive() -> bool:
-    rc, out = run_cmd(["colab", "sessions"], timeout=30)
+    rc, out = run_cmd([COLAB_BIN, "sessions"], timeout=30)
     return rc == 0 and f"[{SESSION}]" in out
 
 
 def cleanup_stray_sessions() -> None:
-    rc, out = run_cmd(["colab", "sessions"], timeout=30)
+    rc, out = run_cmd([COLAB_BIN, "sessions"], timeout=30)
     if rc != 0:
         return
     for line in out.splitlines():
         if line.startswith("[?] "):
             endpoint = line.split()[1]
             log(f"Stopping stray unnamed Colab session: {endpoint}")
-            run_cmd(["colab", "stop", "-s", endpoint], timeout=30)
+            run_cmd([COLAB_BIN, "stop", "-s", endpoint], timeout=30)
 
 
 def allocate_gpu() -> str:
@@ -174,7 +178,7 @@ def allocate_gpu() -> str:
         )
         for gpu, t_sec in candidates:
             log(f"[alloc #{attempt}] Trying Colab GPU={gpu} (timeout={t_sec}s)...")
-            rc, _ = run_cmd(["colab", "start", "-s", SESSION, "--gpu", gpu], timeout=t_sec)
+            rc, _ = run_cmd([COLAB_BIN, "start", "-s", SESSION, "--gpu", gpu], timeout=t_sec)
             if rc == 0 or session_alive():
                 log(f"[alloc] SUCCESS! Allocated {gpu} as '{SESSION}'")
                 cleanup_stray_sessions()
@@ -190,6 +194,18 @@ def get_gh_token() -> str:
     if rc != 0 or not out.strip():
         raise RuntimeError("Failed to get GitHub token from `gh auth token`")
     return out.strip()
+
+
+def get_hf_token() -> str | None:
+    env_tok = os.environ.get("HF_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    cache_tok = Path.home() / ".cache" / "huggingface" / "token"
+    if cache_tok.exists():
+        tok = cache_tok.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    return None
 
 
 def bootstrap_remote() -> dict[str, object]:
@@ -240,23 +256,63 @@ def restore_local_state_to_remote() -> None:
     """Restore v1 SFT base checkpoint + any existing v2 checkpoints onto the VM."""
     # Check what already exists remotely so we don't re-upload on reconnect
     ok, out = colab_exec_script(
-        "import os; print('EXISTS:', [p for p in ['/content/runs/qwen35_2b_v1_sft/final/model.safetensors', '/content/logs/2b_v2_sft.DONE'] if os.path.exists(p)])",
+        "import os; p='/content/runs/qwen35_2b_v1_sft/final/model.safetensors'; "
+        "v1_ok = os.path.exists(p) and os.path.getsize(p) > 3_000_000_000; "
+        "v2_done = os.path.exists('/content/logs/2b_v2_sft.DONE'); "
+        "print(f'STATE: v1_ok={v1_ok} v2_done={v2_done}')",
         timeout=45,
     )
     existing = out if ok else ""
 
     v1_sft_tar = V1_SYNC_DIR / "2b_sft_final.tar.gz"
-    if (
-        v1_sft_tar.exists()
-        and not (SYNC_DIR / "2b_v2_sft_final.tar.gz").exists()
-        and "/content/runs/qwen35_2b_v1_sft/final/model.safetensors" not in existing
-    ):
-        log(f"[restore] Streaming v1 SFT base ({v1_sft_tar.stat().st_size / 1e6:.1f} MB) -> /content/runs/qwen35_2b_v1_sft/final")
-        if not ssh_upload_tar(v1_sft_tar, "/content/runs/qwen35_2b_v1_sft/final"):
-            raise RuntimeError("Failed to upload v1 SFT base checkpoint")
-        log("[restore] Uploaded v1 SFT base cleanly.")
+    need_v1_base = (
+        not (SYNC_DIR / "2b_v2_sft_final.tar.gz").exists()
+        and "v1_ok=True" not in existing
+    )
+    if need_v1_base:
+        pulled_from_hf = False
+        hf_tok = get_hf_token() if V1_HF_REPO else None
+        if V1_HF_REPO and hf_tok:
+            log(f"[restore] Pulling v1 SFT base from HF repo '{V1_HF_REPO}' -> /content/runs/qwen35_2b_v1_sft/final")
+            hf_code = r"""
+import os, time
+from huggingface_hub import snapshot_download
 
-    if (SYNC_DIR / "2b_v2_sft_final.tar.gz").exists() and "/content/logs/2b_v2_sft.DONE" not in existing:
+t0 = time.time()
+dest = "/content/runs/qwen35_2b_v1_sft/final"
+os.makedirs(dest, exist_ok=True)
+snapshot_download(
+    repo_id=os.environ["V1_HF_REPO"],
+    local_dir=dest,
+    token=os.environ["HF_TOKEN"],
+)
+model_file = os.path.join(dest, "model.safetensors")
+size_mb = os.path.getsize(model_file) / 1e6
+assert size_mb > 3000.0, f"Unexpected model.safetensors size: {size_mb:.1f} MB"
+print(f"HF_PULL_OK: {size_mb:.1f} MB in {time.time() - t0:.1f}s", flush=True)
+"""
+            ok_hf, out_hf = colab_exec_script(
+                hf_code,
+                timeout=300,
+                retries=2,
+                env_vars={"HF_TOKEN": hf_tok, "V1_HF_REPO": V1_HF_REPO},
+            )
+            if ok_hf and "HF_PULL_OK:" in out_hf:
+                summary = [ln for ln in out_hf.splitlines() if "HF_PULL_OK:" in ln][-1]
+                log(f"[restore] {summary}")
+                pulled_from_hf = True
+            else:
+                log("[restore] HF Hub pull failed; falling back to SSH tar upload.")
+
+        if not pulled_from_hf:
+            if not v1_sft_tar.exists():
+                raise RuntimeError(f"v1 SFT base unavailable from HF and missing locally at {v1_sft_tar}")
+            log(f"[restore] Streaming v1 SFT base ({v1_sft_tar.stat().st_size / 1e6:.1f} MB) -> /content/runs/qwen35_2b_v1_sft/final")
+            if not ssh_upload_tar(v1_sft_tar, "/content/runs/qwen35_2b_v1_sft/final"):
+                raise RuntimeError("Failed to upload v1 SFT base checkpoint")
+            log("[restore] Uploaded v1 SFT base cleanly.")
+
+    if (SYNC_DIR / "2b_v2_sft_final.tar.gz").exists() and "v2_done=True" not in existing:
         tar = SYNC_DIR / "2b_v2_sft_final.tar.gz"
         log(f"[restore] Streaming v2 SFT final ({tar.stat().st_size / 1e6:.1f} MB) -> /content/runs/qwen35_2b_v2/sft/final")
         if not ssh_upload_tar(tar, "/content/runs/qwen35_2b_v2/sft/final", done_flag="/content/logs/2b_v2_sft.DONE"):
@@ -407,7 +463,7 @@ def sync_artifacts_from_remote(status: dict[str, object]) -> None:
         local_tar = SYNC_DIR / "2b_v2_grpo_final.tar.gz"
         tmp_path = local_tar.with_suffix(".gz.part")
         cmd = [
-            "colab",
+            COLAB_BIN,
             "ssh",
             "-s",
             SESSION,
@@ -504,17 +560,24 @@ print("SLICE_END:" + json.dumps(status, ensure_ascii=False), flush=True)
 
 
 def main() -> None:
-    global SESSION, LOG_FILE
+    global SESSION, LOG_FILE, V1_HF_REPO
 
     parser = argparse.ArgumentParser(description="Fault-tolerant Colab v2 training supervisor")
     parser.add_argument("--session", type=str, default="couplet-v2")
     parser.add_argument("--log-name", type=str, default="supervisor_v2.log")
+    parser.add_argument(
+        "--v1-hf-repo",
+        type=str,
+        default=V1_HF_REPO,
+        help="Private HF repo with v1 Stage-1 SFT base for fast Colab pull (empty to force SSH)",
+    )
     args = parser.parse_args()
 
     SESSION = args.session
+    V1_HF_REPO = args.v1_hf_repo.strip()
     LOG_FILE = SYNC_DIR / args.log_name
     SYNC_DIR.mkdir(parents=True, exist_ok=True)
-    log(f"=== Starting fault-tolerant Colab v2 supervisor (session={SESSION}) ===")
+    log(f"=== Starting fault-tolerant Colab v2 supervisor (session={SESSION}, v1_hf_repo={V1_HF_REPO or 'SSH'}) ===")
 
     while True:
         if (SYNC_DIR / "2b_v2_grpo_final.tar.gz").exists():
@@ -547,7 +610,7 @@ def main() -> None:
                 dones = set(status.get("dones", []))  # type: ignore[arg-type]
                 if "pipeline_v2.DONE" in dones:
                     log("=== v2 REMOTE PIPELINE COMPLETE! Releasing VM ===")
-                    run_cmd(["colab", "stop", "-s", SESSION], timeout=30)
+                    run_cmd([COLAB_BIN, "stop", "-s", SESSION], timeout=30)
                     log("SUPERVISOR_V2_ALL_DONE")
                     return
 
@@ -558,7 +621,7 @@ def main() -> None:
                     )
                     log(f"[ERROR] Remote v2 pipeline exited prematurely!\n{err_out}")
                     (SYNC_DIR / "CRITICAL_ERROR.txt").write_text(err_out, encoding="utf-8")
-                    run_cmd(["colab", "stop", "-s", SESSION], timeout=30)
+                    run_cmd([COLAB_BIN, "stop", "-s", SESSION], timeout=30)
                     sys.exit(2)
 
         except Exception as exc:  # noqa: BLE001
