@@ -2,6 +2,11 @@
 
 基于 **`Qwen3.5-2B-Base`**（及超轻量 **`Qwen3.5-0.8B-Base`** 对照版）与王斌经典数据集 [`wb14123/couplet`](https://huggingface.co/datasets/wb14123/couplet) 两阶段后训练（SFT + 可验证格律规则 GRPO）打造的现代中文对联生成模型与零月费公网演示站，致敬九年前的 [`ai.binwang.me`](https://ai.binwang.me)。
 
+- **在线体验**：[`https://duilian.ieuze.com`](https://duilian.ieuze.com) · [HuggingFace Space](https://huggingface.co/spaces/ieuze/couplet)
+- **开源权重（AGPL-3.0）**：
+  - 2B 主模型：[BF16 (`ieuze/couplet-qwen3.5-2b`)](https://huggingface.co/ieuze/couplet-qwen3.5-2b) · [GGUF `Q4_K_M`/`Q8_0` (`ieuze/couplet-qwen3.5-2b-gguf`)](https://huggingface.co/ieuze/couplet-qwen3.5-2b-gguf)
+  - 0.8B 轻量版：[BF16 (`ieuze/couplet-qwen3.5-0.8b`)](https://huggingface.co/ieuze/couplet-qwen3.5-0.8b) · [GGUF `Q4_K_M`/`Q8_0` (`ieuze/couplet-qwen3.5-0.8b-gguf`)](https://huggingface.co/ieuze/couplet-qwen3.5-0.8b-gguf)
+
 ## 核心亮点
 
 - **纯文本紧凑主干**：通过 `Qwen3_5ForCausalLM` 剥离视觉编码器，保留高效 Gated DeltaNet + GQA 混合主干（2B → **1.88B / Q4_K_M 1.19 GiB**；0.8B → **0.75B / Q4_K_M 499 MiB**）。
