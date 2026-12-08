@@ -14,7 +14,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from couplet_qwen.prompts import extract_lower_from_completion, format_prompt
+from couplet_qwen.prompts import (
+    PROMPT_PREFIX,
+    PROMPT_SEP,
+    abuild_split_upper_token_ids,
+    extract_lower_from_completion,
+    format_prompt,
+)
 from couplet_qwen.rules import compute_grpo_reward, evaluate_pair, normalize_couplet
 
 LLAMA_SERVER_URL = os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:8080").rstrip("/")
@@ -53,25 +59,84 @@ class CoupletResponse(BaseModel):
     fallback_used: bool = False
 
 
+_LLAMA_PROMPT_FRAME_CACHE: dict[str, tuple[list[int], list[int]]] = {}
+
+
+async def _llama_tokenize_with_pieces(
+    client: httpx.AsyncClient,
+    text: str,
+) -> list[tuple[int, str | None]]:
+    resp = await client.post(
+        f"{LLAMA_SERVER_URL}/tokenize",
+        json={"content": text, "add_special": False, "with_pieces": True},
+    )
+    if resp.status_code == 503:
+        raise HTTPException(status_code=503, detail="Model is still loading, please retry.")
+    resp.raise_for_status()
+    toks = resp.json().get("tokens", [])
+    return [
+        (int(t["id"]), t["piece"] if isinstance(t.get("piece"), str) else None)
+        for t in toks
+    ]
+
+
+async def _build_llama_prompt(
+    client: httpx.AsyncClient,
+    upper: str,
+    *,
+    split_all_cjk: bool = False,
+) -> str | list[int]:
+    if not split_all_cjk and "的" not in upper:
+        return format_prompt(upper)
+
+    async def _tok(text: str) -> list[tuple[int, str | None]]:
+        return await _llama_tokenize_with_pieces(client, text)
+
+    upper_ids, modified = await abuild_split_upper_token_ids(
+        upper,
+        _tok,
+        split_all_cjk=split_all_cjk,
+    )
+    if not modified:
+        return format_prompt(upper)
+
+    frame = _LLAMA_PROMPT_FRAME_CACHE.get(LLAMA_SERVER_URL)
+    if frame is None:
+        prefix_ids = [tid for tid, _ in await _tok(PROMPT_PREFIX)]
+        suffix_ids = [tid for tid, _ in await _tok(PROMPT_SEP)]
+        frame = (prefix_ids, suffix_ids)
+        _LLAMA_PROMPT_FRAME_CACHE[LLAMA_SERVER_URL] = frame
+    prefix_ids, suffix_ids = frame
+    return [*prefix_ids, *upper_ids, *suffix_ids]
+
+
 async def _default_llama_generate(
     prompt: str,
     temperature: float,
     seed: int | None,
     max_tokens: int,
+    *,
+    upper: str | None = None,
+    split_all_cjk: bool = False,
 ) -> str:
-    payload: dict[str, Any] = {
-        "prompt": prompt,
-        "n_predict": max_tokens,
-        "temperature": temperature,
-        "top_p": 0.92 if temperature > 0.1 else 1.0,
-        "repeat_penalty": 1.0,
-        "stop": ["\n", "<|endoftext|>"],
-        "cache_prompt": True,
-    }
-    if seed is not None:
-        payload["seed"] = seed
-
     async with httpx.AsyncClient(timeout=45.0) as client:
+        prompt_payload: str | list[int] = (
+            await _build_llama_prompt(client, upper, split_all_cjk=split_all_cjk)
+            if upper is not None
+            else prompt
+        )
+        payload: dict[str, Any] = {
+            "prompt": prompt_payload,
+            "n_predict": max_tokens,
+            "temperature": temperature,
+            "top_p": 0.92 if temperature > 0.1 else 1.0,
+            "repeat_penalty": 1.0,
+            "stop": ["\n", "<|endoftext|>"],
+            "cache_prompt": True,
+        }
+        if seed is not None:
+            payload["seed"] = seed
+
         resp = await client.post(f"{LLAMA_SERVER_URL}/completion", json=payload)
         if resp.status_code == 503:
             raise HTTPException(status_code=503, detail="Model is still loading, please retry.")
@@ -126,7 +191,14 @@ def create_app(generate_fn: GenerateFn | None = None) -> FastAPI:
         seed = req.seed if req.seed is not None else default_seed
         temp = 0.85 if req.reroll else 0.0
 
-        raw1 = await gen_fn(prompt, temp, seed, max_tokens)
+        async def _call_gen(t: float, s: int | None, split_all: bool) -> str:
+            if gen_fn is _default_llama_generate:
+                return await _default_llama_generate(
+                    prompt, t, s, max_tokens, upper=upper, split_all_cjk=split_all
+                )
+            return await gen_fn(prompt, t, s, max_tokens)
+
+        raw1 = await _call_gen(temp, seed, False)
         cand1 = normalize_couplet(extract_lower_from_completion(raw1))
         sc1 = evaluate_pair(upper, cand1)
         rew1, _ = compute_grpo_reward(upper, cand1)
@@ -138,8 +210,11 @@ def create_app(generate_fn: GenerateFn | None = None) -> FastAPI:
         if need_retry:
             fallback_used = True
             retry_seed = (seed + 9973) if seed is not None else random.randint(1, 2_000_000)
-            retry_temp = 0.95 if req.reroll else 0.65
-            raw2 = await gen_fn(prompt, retry_temp, retry_seed, max_tokens)
+            retry_split_all = not sc1.length_ok
+            retry_temp = 0.35 if (retry_split_all and not req.reroll) else (
+                0.95 if req.reroll else 0.65
+            )
+            raw2 = await _call_gen(retry_temp, retry_seed, retry_split_all)
             cand2 = normalize_couplet(extract_lower_from_completion(raw2))
             sc2 = evaluate_pair(upper, cand2)
             rew2, _ = compute_grpo_reward(upper, cand2)

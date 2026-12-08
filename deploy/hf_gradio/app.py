@@ -33,7 +33,13 @@ import torch  # noqa: E402
 from huggingface_hub import hf_hub_download  # noqa: E402
 from transformers import AutoTokenizer, Qwen3_5ForCausalLM  # noqa: E402
 
-from couplet_qwen.prompts import extract_lower_from_completion, format_prompt  # noqa: E402
+from couplet_qwen.prompts import (  # noqa: E402
+    PROMPT_PREFIX,
+    PROMPT_SEP,
+    build_split_upper_token_ids,
+    extract_lower_from_completion,
+    format_prompt,
+)
 from couplet_qwen.rules import compute_grpo_reward, evaluate_pair, normalize_couplet  # noqa: E402
 
 try:
@@ -76,6 +82,9 @@ print(f"[startup] Loading tokenizer & BF16 model '{MODEL_ID}' onto CPU RAM...", 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, token=HF_TOKEN)
 if tokenizer.pad_token_id is None:
     tokenizer.pad_token = tokenizer.eos_token
+_TORCH_PREFIX_IDS = tokenizer.encode(PROMPT_PREFIX, add_special_tokens=False)
+_TORCH_SEP_IDS = tokenizer.encode(PROMPT_SEP, add_special_tokens=False)
+_LLAMA_FRAME_IDS: tuple[list[int], list[int]] | None = None
 
 model = Qwen3_5ForCausalLM.from_pretrained(
     MODEL_ID,
@@ -173,7 +182,7 @@ def _select_best_with_fallback(
     decode_fn: Any,
 ) -> tuple[str, Any, bool]:
     temp1 = 0.85 if reroll else 0.0
-    cand1 = decode_fn(temp1, use_seed)
+    cand1 = decode_fn(temp1, use_seed, False)
     sc1 = evaluate_pair(upper, cand1)
     rew1, _ = compute_grpo_reward(upper, cand1)
 
@@ -183,8 +192,9 @@ def _select_best_with_fallback(
     if (not sc1.strict_pass) or (reroll and cand1 in avoid_set):
         fallback_used = True
         retry_seed = use_seed + 9973
-        retry_temp = 0.95 if reroll else 0.65
-        cand2 = decode_fn(retry_temp, retry_seed)
+        retry_split_all = not sc1.length_ok
+        retry_temp = 0.35 if (retry_split_all and not reroll) else (0.95 if reroll else 0.65)
+        cand2 = decode_fn(retry_temp, retry_seed, retry_split_all)
         sc2 = evaluate_pair(upper, cand2)
         rew2, _ = compute_grpo_reward(upper, cand2)
 
@@ -202,18 +212,43 @@ def _select_best_with_fallback(
     return best_cand, best_sc, fallback_used
 
 
+def _encode_prompt_ids_torch(upper: str, *, split_all_cjk: bool = False) -> list[int]:
+    if not split_all_cjk and "的" not in upper:
+        return tokenizer.encode(format_prompt(upper), add_special_tokens=False)
+
+    def _tok(text: str) -> list[tuple[int, str | None]]:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        return [
+            (
+                tid,
+                tokenizer.decode(
+                    [tid], skip_special_tokens=False, clean_up_tokenization_spaces=False
+                ),
+            )
+            for tid in ids
+        ]
+
+    upper_ids, modified = build_split_upper_token_ids(upper, _tok, split_all_cjk=split_all_cjk)
+    if not modified:
+        return tokenizer.encode(format_prompt(upper), add_special_tokens=False)
+    return [*_TORCH_PREFIX_IDS, *upper_ids, *_TORCH_SEP_IDS]
+
+
 def _decode_torch(
-    prompt: str,
+    upper: str,
     max_new_tokens: int,
     temperature: float,
     seed: int,
     device: str,
+    split_all_cjk: bool = False,
 ) -> str:
     torch.manual_seed(seed)
     if device == "cuda":
         torch.cuda.manual_seed_all(seed)
 
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    prompt_ids = _encode_prompt_ids_torch(upper, split_all_cjk=split_all_cjk)
+    input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    attention_mask = torch.ones_like(input_ids)
     gen_kwargs: dict[str, Any] = {
         "max_new_tokens": max_new_tokens,
         "pad_token_id": tokenizer.pad_token_id,
@@ -227,9 +262,9 @@ def _decode_torch(
         gen_kwargs["top_p"] = 0.92
 
     with torch.inference_mode():
-        out = model.generate(**inputs, **gen_kwargs)
+        out = model.generate(input_ids=input_ids, attention_mask=attention_mask, **gen_kwargs)
 
-    gen_ids = out[0][inputs["input_ids"].shape[1] :]
+    gen_ids = out[0][input_ids.shape[1] :]
     raw = tokenizer.decode(gen_ids, skip_special_tokens=True)
     return normalize_couplet(extract_lower_from_completion(raw))
 
@@ -247,7 +282,6 @@ def _generate_on_zerogpu(
         model = model.to("cuda")
 
     t0 = time.perf_counter()
-    prompt = format_prompt(upper)
     max_new_tokens = min(64, max(20, len(upper) * 2 + 8))
 
     best_cand, best_sc, fb = _select_best_with_fallback(
@@ -255,7 +289,9 @@ def _generate_on_zerogpu(
         reroll,
         avoid_set,
         use_seed,
-        lambda temp, s: _decode_torch(prompt, max_new_tokens, temp, s, device),
+        lambda temp, s, split_all: _decode_torch(
+            upper, max_new_tokens, temp, s, device, split_all_cjk=split_all
+        ),
     )
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     return {
@@ -269,6 +305,40 @@ def _generate_on_zerogpu(
     }
 
 
+def _build_llama_prompt_sync(
+    client: httpx.Client,
+    upper: str,
+    *,
+    split_all_cjk: bool = False,
+) -> str | list[int]:
+    global _LLAMA_FRAME_IDS
+    if not split_all_cjk and "的" not in upper:
+        return format_prompt(upper)
+
+    def _tok(text: str) -> list[tuple[int, str | None]]:
+        r = client.post(
+            f"{LLAMA_URL}/tokenize",
+            json={"content": text, "add_special": False, "with_pieces": True},
+        )
+        r.raise_for_status()
+        toks = r.json().get("tokens", [])
+        return [
+            (int(t["id"]), t["piece"] if isinstance(t.get("piece"), str) else None)
+            for t in toks
+        ]
+
+    upper_ids, modified = build_split_upper_token_ids(upper, _tok, split_all_cjk=split_all_cjk)
+    if not modified:
+        return format_prompt(upper)
+
+    if _LLAMA_FRAME_IDS is None:
+        prefix_ids = [tid for tid, _ in _tok(PROMPT_PREFIX)]
+        suffix_ids = [tid for tid, _ in _tok(PROMPT_SEP)]
+        _LLAMA_FRAME_IDS = (prefix_ids, suffix_ids)
+    prefix_ids, suffix_ids = _LLAMA_FRAME_IDS
+    return [*prefix_ids, *upper_ids, *suffix_ids]
+
+
 def _generate_on_cpu_llama(
     upper: str,
     reroll: bool,
@@ -279,17 +349,19 @@ def _generate_on_cpu_llama(
         _llama_ready.wait(timeout=12.0)
 
     t0 = time.perf_counter()
-    prompt = format_prompt(upper)
     max_new_tokens = min(64, max(20, len(upper) * 2 + 8))
 
     if _llama_ready.is_set():
         with httpx.Client(timeout=30.0) as client:
 
-            def _decode_llama(temp: float, seed: int) -> str:
+            def _decode_llama(temp: float, seed: int, split_all: bool) -> str:
+                prompt_payload = _build_llama_prompt_sync(
+                    client, upper, split_all_cjk=split_all
+                )
                 r = client.post(
                     f"{LLAMA_URL}/completion",
                     json={
-                        "prompt": prompt,
+                        "prompt": prompt_payload,
                         "n_predict": max_new_tokens,
                         "temperature": temp,
                         "top_p": 0.92 if temp > 0.1 else 1.0,
@@ -323,7 +395,9 @@ def _generate_on_cpu_llama(
         reroll,
         avoid_set,
         use_seed,
-        lambda temp, s: _decode_torch(prompt, max_new_tokens, temp, s, "cpu"),
+        lambda temp, s, split_all: _decode_torch(
+            upper, max_new_tokens, temp, s, "cpu", split_all_cjk=split_all
+        ),
     )
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     return {
