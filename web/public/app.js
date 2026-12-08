@@ -10,6 +10,8 @@ const rerollBtn = document.getElementById("reroll-btn");
 const copyBtn = document.getElementById("copy-btn");
 const layoutBtn = document.getElementById("layout-btn");
 const hourToggle = document.getElementById("hour-toggle");
+const infoWrap = document.getElementById("info-wrap");
+const infoTrigger = document.getElementById("info-trigger");
 const statusMsg = document.getElementById("status-msg");
 const resultArea = document.getElementById("result-area");
 const scrollsEl = document.getElementById("scrolls");
@@ -52,6 +54,21 @@ hourToggle.addEventListener("click", () => {
   const cur = document.body.getAttribute("data-hour");
   applyHour(cur === "night" ? "afternoon" : "night");
 });
+
+/* --- Tap toggle for mobile/touch users (hover works automatically on desktop) --- */
+if (infoWrap && infoTrigger) {
+  infoTrigger.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isOpen = infoWrap.classList.toggle("open");
+    infoTrigger.setAttribute("aria-expanded", String(isOpen));
+  });
+  document.addEventListener("click", (e) => {
+    if (!infoWrap.contains(e.target)) {
+      infoWrap.classList.remove("open");
+      infoTrigger.setAttribute("aria-expanded", "false");
+    }
+  });
+}
 
 /* --- Vertical / Horizontal scroll layout --- */
 function applyLayout(mode) {

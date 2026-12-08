@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#261a12" />
-  <title>对联 · Ieuze Shen</title>
+  <title>对联 · ieuze</title>
   <meta
     name="description"
     content="AI 给您对对联 — 致敬 ai.binwang.me，基于 Qwen3.5-2B 与王斌数据集两阶段后训练（SFT + GRPO），免费 ZeroGPU 驱动。"
@@ -48,15 +48,40 @@
   <main id="main" tabindex="-1">
     <article class="leaf page">
       <header class="page-head">
-        <div class="initial" aria-hidden="true">聯</div>
-        <div class="head-copy">
-          <p class="t-label">AI 给您对对联 · Qwen3.5</p>
-          <h1 class="t-title">对对联</h1>
-          <p class="t-lede">
-            致敬九年前的
-            <a class="link" href="https://ai.binwang.me" target="_blank" rel="noopener">ai.binwang.me</a>，
-            以 Qwen3.5-2B 纯文本主干与王斌数据集两阶段后训练，免费 ZeroGPU 驱动。
-          </p>
+        <div class="head-main">
+          <div class="initial" aria-hidden="true">聯</div>
+          <div class="head-copy">
+            <p class="t-label">AI 给您对对联</p>
+            <h1 class="t-title">对对联</h1>
+          </div>
+        </div>
+
+        <div class="info-wrap" id="info-wrap">
+          <button
+            id="info-trigger"
+            type="button"
+            class="info-trigger"
+            aria-expanded="false"
+            aria-controls="info-bubble"
+            aria-label="查看模型与项目说明"
+          >
+            <span class="info-icon" aria-hidden="true">i</span>
+            <span>关于</span>
+          </button>
+          <div id="info-bubble" class="info-bubble" role="dialog" aria-label="模型与项目说明">
+            <p>
+              致敬九年前的
+              <a class="link" href="https://ai.binwang.me" target="_blank" rel="noopener">ai.binwang.me</a>，
+              由 <code>Qwen3.5-2B-Base</code> 剥离视觉编码器后的 1.88B 纯文本主干出发，在零泄漏清洗的 76.2 万条
+              <a class="link" href="https://huggingface.co/datasets/wb14123/couplet" target="_blank" rel="noopener">wb14123/couplet</a>
+              上完成 SFT 与 600 步可验证格律规则 GRPO（字数、标点、复字回文镜像、同位不重字及含古入声字表的平仄对立），免费 ZeroGPU 驱动。
+            </p>
+            <p class="info-stats">
+              古典 Strict <strong>96.5%</strong> <span class="dot">·</span>
+              三裁判盲评胜 2017 经典版 <strong>86.0%</strong>（现代） / <strong>68.5%</strong>（古典） <span class="dot">·</span>
+              每人每日享独立免费 ZeroGPU 额度
+            </p>
+          </div>
         </div>
       </header>
 
@@ -117,32 +142,12 @@
         <div id="checks-bar" class="checks-bar" aria-label="格律检验"></div>
         <p id="meta-line" class="meta-line t-caption"></p>
       </section>
-
-      <div class="orn" aria-hidden="true"></div>
-
-      <section class="colophon" aria-label="模型与协议说明">
-        <div class="entry">
-          <div class="margin t-label">关于模型</div>
-          <div class="main">
-            <p class="t-body">
-              由 <code>Qwen3.5-2B-Base</code> 剥离视觉编码器后的 1.88B 纯文本主干出发，在零泄漏清洗的 76.2 万条
-              <a class="link" href="https://huggingface.co/datasets/wb14123/couplet" target="_blank" rel="noopener">wb14123/couplet</a>
-              上完成 SFT 与 600 步可验证格律规则 GRPO（字数、标点、复字回文镜像、同位不重字及含古入声字表的平仄对立）。
-            </p>
-            <p class="t-meta colophon-stats">
-              古典 Strict <strong>96.5%</strong> <span class="dot">·</span>
-              三裁判盲评胜 2017 经典版 <strong>86.0%</strong>（现代） / <strong>68.5%</strong>（古典） <span class="dot">·</span>
-              每人每日享独立免费 ZeroGPU 额度
-            </p>
-          </div>
-        </div>
-      </section>
     </article>
   </main>
 
   <footer class="site-footer">
     <div class="wrap footer-row">
-      <p class="t-meta">© 2026 沈悠然 · 遵循 AGPL-3.0 开源</p>
+      <p class="t-meta">© 2026 ieuze · AGPL-3.0</p>
       <ul class="t-meta">
         <li><a class="quiet" href="https://ieuze.com/zh/">主页</a></li>
         <li><a class="quiet" href="https://github.com/ieuze/couplet" target="_blank" rel="noopener">源码</a></li>
