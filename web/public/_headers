@@ -1,0 +1,5 @@
+/app.js
+  Cache-Control: public, max-age=60, must-revalidate
+
+/styles.css
+  Cache-Control: public, max-age=60, must-revalidate
