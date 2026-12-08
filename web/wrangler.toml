@@ -1,10 +1,10 @@
-name = "couplet-qwen-web"
+name = "couplet-web"
 compatibility_date = "2026-12-01"
 pages_build_output_dir = "./public"
 
 [vars]
-# Replace with your deployed HF Space direct URL, e.g. https://ieuze-couplet-qwen.hf.space
-BACKEND_URL = "https://ieuze-couplet-qwen.hf.space"
+# Replace with your deployed HF Space direct URL, e.g. https://<hf-user>-couplet.hf.space
+BACKEND_URL = "https://ieuze-couplet.hf.space"
 CACHE_TTL_SECONDS = "2592000"
 RATE_LIMIT_PER_MIN = "20"
 

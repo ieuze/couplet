@@ -24,7 +24,7 @@ from pathlib import Path
 
 SESSION = "couplet-train"
 TARGET = "both"
-REPO_DIR = Path("/home/user/repos/couplet-qwen")
+REPO_DIR = Path(__file__).resolve().parent.parent
 SYNC_DIR = REPO_DIR / "artifacts" / "colab_sync"
 LOG_FILE = SYNC_DIR / "supervisor.log"
 
@@ -225,7 +225,7 @@ def sh(cmd, cwd=None):
 
 tok = os.environ["GH_TOKEN"]
 if not os.path.exists("/content/couplet-qwen"):
-    sh(f"git clone --depth 1 https://x-access-token:{tok}@github.com/ieuze/couplet-qwen.git /content/couplet-qwen")
+    sh(f"git clone --depth 1 https://x-access-token:{tok}@github.com/ieuze/couplet.git /content/couplet-qwen")
 else:
     sh("git pull --ff-only", cwd="/content/couplet-qwen")
 

@@ -6,7 +6,7 @@ Examples:
   python scripts/run_on_colab.py --probe
 
   # Run 2-minute smoke test on the first available GPU
-  python scripts/run_on_colab.py --stage smoke --repo-url https://github.com/ieuze/couplet-qwen.git
+  python scripts/run_on_colab.py --stage smoke --repo-url https://github.com/ieuze/couplet.git
 
   # Run full Stage-1 + Stage-2 training for Qwen3.5-2B-Base
   python scripts/run_on_colab.py --stage all --model Qwen/Qwen3.5-2B-Base --mode full
@@ -156,7 +156,7 @@ def main() -> None:
     parser.add_argument("--model", type=str, default="Qwen/Qwen3.5-2B-Base")
     parser.add_argument("--mode", choices=("full", "lora"), default="full")
     parser.add_argument("--run-name", type=str, default=None)
-    parser.add_argument("--repo-url", type=str, default="https://github.com/ieuze/couplet-qwen.git")
+    parser.add_argument("--repo-url", type=str, default="https://github.com/ieuze/couplet.git")
     parser.add_argument("--branch", type=str, default="main")
     parser.add_argument("--hf-repo", type=str, default="")
     parser.add_argument("--keep", action="store_true", help="Keep Colab session alive after script")
