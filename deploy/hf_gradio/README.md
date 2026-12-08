@@ -9,7 +9,7 @@ python_version: 3.12
 app_file: app.py
 license: agpl-3.0
 pinned: false
-short_description: Qwen3.5-2B + GRPO modern Chinese couplet generator on ZeroGPU
+short_description: Qwen3.5-2B + GRPO Chinese couplet generator on ZeroGPU
 ---
 
 # AI 给您对对联 · Qwen3.5 现代版

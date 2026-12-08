@@ -7,7 +7,7 @@ sdk: docker
 app_port: 7860
 license: agpl-3.0
 pinned: false
-short_description: Qwen3.5 + GRPO modern Chinese couplet generator on 2 vCPU
+short_description: Qwen3.5-2B + GRPO Chinese couplet generator on 2 vCPU
 ---
 
 # AI 给您对对联 · Qwen3.5 现代版
